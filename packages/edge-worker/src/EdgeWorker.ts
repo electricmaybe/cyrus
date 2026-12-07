@@ -6665,7 +6665,11 @@ ${taskSection}`;
 				runnerHandoff: { from: current, to: otherRunner, at: Date.now() },
 			};
 			const section = buildSection(current);
-			const note = `${label(current)} usage limit reached (${entry?.limitName ?? "usage limit"}${resetClock ? `, resets ${resetClock}` : ""}). Continuing on ${label(otherRunner)} (${model}).`;
+			// Work started from the waiting list already got its waiting note
+			// (it continues by itself), so it gets no second note here.
+			const note = args.fromWake
+				? undefined
+				: `${label(current)} usage limit reached (${entry?.limitName ?? "usage limit"}${resetClock ? `, resets ${resetClock}` : ""}). Continuing on ${label(otherRunner)} (${model}).`;
 			const revert = () => {
 				session.metadata = {
 					...session.metadata,

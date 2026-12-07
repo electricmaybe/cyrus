@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Runner failover: work that waited because Claude and Gemini were both at their usage limit no longer posts a second, outdated "usage limit reached" note when it starts; the waiting note is the only one. Stored work whose start took longer than 10 minutes is now removed, or waits again, as soon as that start ends, instead of staying stuck until the next restart. The repository setup script no longer fails in worktrees on machines without the original author's local file. ([EM-4386](https://linear.app/electricmaybe/issue/EM-4386))
+
 ### Changed
 
 - Cyrus's default prompts no longer notify or assign people: pull/merge request bodies have no assignee line, Linear summaries and answers write names as plain text instead of mentions, orchestrator sub-issues are delegated to Cyrus with no assignee, and the PR/MR interaction tip is only added when a bot username is configured. ([EM-4375](https://linear.app/electricmaybe/issue/EM-4375))

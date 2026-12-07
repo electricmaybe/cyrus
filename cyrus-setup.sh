@@ -25,4 +25,8 @@ else
     echo "CYRUS_SERVER_PORT=$CYRUS_SERVER_PORT" >> .env
 fi
 
-cp /Users/cyrusops/code/cyrus/CLAUDE.local.md CLAUDE.local.md
+if [ -f /Users/cyrusops/code/cyrus/CLAUDE.local.md ]; then
+    cp /Users/cyrusops/code/cyrus/CLAUDE.local.md CLAUDE.local.md
+fi
+
+exit 0
