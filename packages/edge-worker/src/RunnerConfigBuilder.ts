@@ -56,6 +56,8 @@ export interface IChatToolResolver {
  */
 export interface IRunnerSelector {
 	getDefaultRunner(): RunnerType;
+	/** Default for a new chat session; respects a Claude usage limit. */
+	getRunnerForNewChatSession?(): RunnerType;
 	determineRunnerSelection(
 		labels: string[],
 		issueDescription?: string,
@@ -312,7 +314,9 @@ export class RunnerConfigBuilder {
 
 		input.logger.debug("Chat session allowed tools:", allowedTools);
 		const runnerType =
-			input.runnerType ?? this.runnerSelector.getDefaultRunner();
+			input.runnerType ??
+			this.runnerSelector.getRunnerForNewChatSession?.() ??
+			this.runnerSelector.getDefaultRunner();
 
 		// Shared auto-memory across all chat threads on this platform. Lives
 		// under cyrusHome (not the per-thread workspace) so memory built up in
@@ -404,8 +408,21 @@ export class RunnerConfigBuilder {
 		let modelOverride = runnerSelection.modelOverride;
 		let fallbackModelOverride = runnerSelection.fallbackModelOverride;
 
+		// A session handed over after a usage limit stays on the runner it was
+		// handed to, whatever the labels or stale Claude/Gemini session ids say.
+		const handoff = input.session.metadata?.runnerHandoff;
+		if (handoff) {
+			if (runnerType !== handoff.to) {
+				runnerType = handoff.to;
+				modelOverride = this.runnerSelector.getDefaultModelForRunner(
+					handoff.to,
+				);
+				fallbackModelOverride =
+					this.runnerSelector.getDefaultFallbackModelForRunner(handoff.to);
+			}
+		}
 		// If the labels have changed, and we are resuming a session. Use the existing runner for the session.
-		if (input.session.claudeSessionId && runnerType !== "claude") {
+		else if (input.session.claudeSessionId && runnerType !== "claude") {
 			runnerType = "claude";
 			modelOverride = this.runnerSelector.getDefaultModelForRunner("claude");
 			fallbackModelOverride =

@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - Cyrus's default prompts no longer notify or assign people: pull/merge request bodies have no assignee line, Linear summaries and answers write names as plain text instead of mentions, orchestrator sub-issues are delegated to Cyrus with no assignee, and the PR/MR interaction tip is only added when a bot username is configured. ([EM-4375](https://linear.app/electricmaybe/issue/EM-4375))
 
+### Added
+
+- Cyrus now keeps working when the Claude subscription hits its usage limit. The limited session continues on Gemini in the same Linear session and worktree, new sessions start on Gemini, and everything returns to Claude after the reset, with no redeploy. If Gemini is limited too, the work waits and starts automatically at the earlier reset. Sessions queued for a runner slot, or parked by a limit, are stored and start again after a restart, once the service is ready and only if their issue is still open and still delegated to Cyrus; a failed start is retried after 1, 5 and 15 minutes, and work that keeps failing to start is dropped with one error note instead of looping on every boot. Parallel Claude sessions are now capped at 5 by default (`CYRUS_CLAUDE_MAX_CONCURRENCY`, `0` or `unlimited` for no cap, like the Gemini variable); sessions beyond the cap wait in the stored queue in arrival order, and stopping a session that is still waiting cancels its start. A restart or deploy keeps every stored entry and starts it once; a Linear outage no longer drops stored work (it is checked again every 15 minutes); a stop during a start or resume cancels it; sessions that only wait for a scheduled wakeup give their slot back, and warm Claude sessions are not counted against the Claude cap. `CYRUS_RUNNER_QUEUE_RESTORE=off` drops stored work on boot instead of starting it. Set `CYRUS_RUNNER_FAILOVER=off` to disable. See `docs/RUNNER_FAILOVER.md`. ([#2](https://github.com/electricmaybe/cyrus/pull/2))
+
 ## [0.2.86] - 2026-11-25
 
 ### Added

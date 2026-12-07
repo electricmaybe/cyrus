@@ -454,6 +454,11 @@ export class AgentSessionManager extends EventEmitter {
 		return true;
 	}
 
+	/** True while a user stop for the session is pending (not yet consumed). */
+	isSessionStopRequested(linearAgentActivitySessionId: string): boolean {
+		return this.stopRequestedSessions.has(linearAgentActivitySessionId);
+	}
+
 	requestSessionStop(linearAgentActivitySessionId: string): void {
 		this.stopRequestedSessions.add(linearAgentActivitySessionId);
 	}
@@ -644,6 +649,49 @@ export class AgentSessionManager extends EventEmitter {
 		// empty line between real activities in Linear.
 		if (!buffered.content?.trim()) return;
 		await this.syncEntryToActivitySink(buffered, sessionId);
+	}
+
+	/**
+	 * Called when a session's runner is replaced after a usage limit. Posts any
+	 * buffered assistant text as a thought and drops the per-turn buffers so
+	 * the old runner's last text cannot become the new runner's final response.
+	 */
+	async prepareForRunnerHandoff(sessionId: string): Promise<void> {
+		await this.messageProcessingQueues.get(sessionId);
+		await this.flushBufferedAssistant(sessionId);
+		this.lastAssistantBodyBySession.delete(sessionId);
+		this.lastAssistantBodyIsToolInputBySession.delete(sessionId);
+		this.activeTasksBySession.delete(sessionId);
+	}
+
+	/**
+	 * Tail of the earlier work Cyrus already holds for a session: the most
+	 * recent assistant text entries, newest last, bounded by `maxChars`.
+	 */
+	getRecentAssistantText(sessionId: string, maxChars = 4000): string[] {
+		const entries = this.entries.get(sessionId) ?? [];
+		const picked: string[] = [];
+		let total = 0;
+		for (let i = entries.length - 1; i >= 0 && picked.length < 5; i--) {
+			const entry = entries[i];
+			if (
+				!entry ||
+				entry.type !== "assistant" ||
+				entry.metadata?.toolUseId ||
+				!entry.content?.trim()
+			) {
+				continue;
+			}
+			let text = entry.content.trim();
+			if (total + text.length > maxChars) {
+				text = text.slice(Math.max(0, text.length - (maxChars - total)));
+				if (text.length === 0) break;
+			}
+			picked.unshift(text);
+			total += text.length;
+			if (total >= maxChars) break;
+		}
+		return picked;
 	}
 
 	/**

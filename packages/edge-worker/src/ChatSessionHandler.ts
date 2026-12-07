@@ -424,7 +424,16 @@ export class ChatSessionHandler<TEvent> {
 					? runner.startStreaming(userPrompt)
 					: runner.start(userPrompt);
 			startPromise
-				.then((sessionInfo: AgentSessionInfo) => {
+				.then((sessionInfo: AgentSessionInfo | undefined) => {
+					if (!sessionInfo) {
+						// Stopped before it got a slot (stop or shutdown): it never ran,
+						// so no reply will come for the queued events.
+						this.logger.info(
+							`${this.adapter.platformName} session ${sessionId} was cancelled before it started`,
+						);
+						this.clearPendingReplies(sessionId);
+						return;
+					}
 					this.logger.info(
 						`${this.adapter.platformName} session started: ${sessionInfo.sessionId}`,
 					);
@@ -630,7 +639,14 @@ export class ChatSessionHandler<TEvent> {
 				? runner.startStreaming(resumePrompt)
 				: runner.start(resumePrompt);
 		startPromise
-			.then((sessionInfo: AgentSessionInfo) => {
+			.then((sessionInfo: AgentSessionInfo | undefined) => {
+				if (!sessionInfo) {
+					this.logger.info(
+						`${this.adapter.platformName} session ${sessionId} was cancelled before it resumed`,
+					);
+					this.clearPendingReplies(sessionId);
+					return;
+				}
 				this.logger.info(
 					`${this.adapter.platformName} session resumed: ${sessionInfo.sessionId} (was ${resumeSessionId})`,
 				);

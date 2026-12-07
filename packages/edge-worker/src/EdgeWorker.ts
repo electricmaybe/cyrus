@@ -174,6 +174,19 @@ import { ConfigManager, type RepositoryChanges } from "./ConfigManager.js";
 import { DefaultSkillsDeployer } from "./DefaultSkillsDeployer.js";
 import { DeviceHeartbeat } from "./DeviceHeartbeat.js";
 import { EgressProxy } from "./EgressProxy.js";
+import {
+	RunnerAvailabilityStore,
+	type WaitingWork,
+} from "./failover/RunnerAvailabilityStore.js";
+import {
+	type FailoverHost,
+	formatUtcClock,
+	markOriginOnStop,
+	promptOf,
+	RunnerFailover,
+	type RunnerOrigin,
+	type WaitingPrompt,
+} from "./failover/RunnerFailover.js";
 import { GitHubCiRouter } from "./GitHubCiRouter.js";
 import { GitHubFollowThroughRouter } from "./GitHubFollowThroughRouter.js";
 import { GitService } from "./GitService.js";
@@ -191,7 +204,12 @@ import {
 	RepositoryRouter,
 	type RepositoryRouterDeps,
 } from "./RepositoryRouter.js";
-import { capRunnerStarts, SessionSemaphore } from "./RunnerConcurrency.js";
+import {
+	capRunnerStarts,
+	parseRunnerConcurrency,
+	releaseSlotsWhileIdle,
+	SessionSemaphore,
+} from "./RunnerConcurrency.js";
 import {
 	RunnerConfigBuilder,
 	resolveIssueMcpConfigPath,
@@ -232,6 +250,51 @@ type CyrusToolsMcpContext = {
  *   managing Claude Code processes, and
  *   processes results through to Linear Agent Activity Sessions
  */
+/** Render prompts that arrived while work was parked, for the new run. */
+/** Delegate (agent) of a Linear issue; the core Issue type does not name it. */
+function delegateIdOf(issue: unknown): string | undefined {
+	const id = (issue as { delegateId?: unknown } | null)?.delegateId;
+	return typeof id === "string" ? id : undefined;
+}
+
+function formatFollowUps(prompts: WaitingPrompt[]): string {
+	const parts = prompts
+		.filter((p) => p.promptBody || p.attachmentManifest)
+		.map((p) =>
+			[
+				p.commentAuthor ? `From ${p.commentAuthor}:` : undefined,
+				p.promptBody,
+				p.attachmentManifest,
+			]
+				.filter(Boolean)
+				.join("\n"),
+		);
+	return parts.length === 0
+		? ""
+		: `<follow_up_prompts>\nThe user added these while this work was waiting for a usage limit to reset:\n${parts.join("\n\n")}\n</follow_up_prompts>`;
+}
+
+/** Keep the prompt of the latest turn so a handoff can restate it. */
+function recordTurnPrompt(
+	session: CyrusAgentSession,
+	promptBody: string,
+	attachmentManifest?: string,
+): void {
+	const text = [promptBody, attachmentManifest].filter(Boolean).join("\n\n");
+	if (!text) return;
+	session.metadata = {
+		...session.metadata,
+		lastTurnPrompt: text.slice(0, 4000),
+	};
+}
+
+/** A user prompt held back while the session's runner is being replaced. */
+interface HeldPrompt extends WaitingPrompt {
+	additionalAllowedDirectories?: string[];
+	linearWorkspaceId?: string;
+	maxTurns?: number;
+}
+
 export class EdgeWorker extends EventEmitter {
 	private config: EdgeWorkerConfig;
 	private repositories: Map<string, RepositoryConfig> = new Map(); // repository 'id' (internal, stored in config.json) mapped to the full repo config
@@ -279,10 +342,35 @@ export class EdgeWorker extends EventEmitter {
 	// Extracted service modules
 	private attachmentService: AttachmentService;
 	private runnerSelectionService: RunnerSelectionService;
+	/** Claude <-> Gemini usage-limit failover (see docs/RUNNER_FAILOVER.md). */
+	private runnerFailover: RunnerFailover;
+	private runnerAvailabilityStore: RunnerAvailabilityStore;
+	/**
+	 * Sessions whose runner was just replaced after a usage limit. Until the new
+	 * runner is attached, prompts for the session are held back and a stop
+	 * signal cancels the handoff.
+	 */
+	private readonly handoffs = new Map<
+		string,
+		{
+			cancelled: boolean;
+			attached: boolean;
+			held: HeldPrompt[];
+			/** Held for a start in progress (not a handoff to another runner). */
+			forStart?: boolean;
+		}
+	>();
+	/** Origin of the run a config was built for (to mark runs Cyrus stops itself). */
+	private readonly runnerOrigins = new WeakMap<
+		AgentRunnerConfig,
+		RunnerOrigin
+	>();
 	/** Global cap on concurrently executing runner sessions (see maxConcurrentSessions). */
 	private runnerSlots: SessionSemaphore;
 	/** Per-runner cap for Gemini/Antigravity (maxConcurrency: 1 for rolling quota protection). */
 	private geminiRunnerSlots: SessionSemaphore;
+	/** Cap on parallel Claude sessions (CYRUS_CLAUDE_MAX_CONCURRENCY): default 5, `0` or `unlimited` = no cap. Warm sessions are exempt. */
+	private claudeRunnerSlots: SessionSemaphore;
 	private toolPermissionResolver: ToolPermissionResolver;
 	private mcpConfigService: McpConfigService;
 	private runnerConfigBuilder: RunnerConfigBuilder;
@@ -622,24 +710,46 @@ export class EdgeWorker extends EventEmitter {
 			this.config.linearWorkspaces || {},
 		);
 		this.runnerSelectionService = new RunnerSelectionService(this.config);
+		{
+			const marginSeconds = Number(
+				process.env.CYRUS_RUNNER_FAILOVER_MARGIN_SECONDS ?? "120",
+			);
+			this.runnerAvailabilityStore = new RunnerAvailabilityStore({
+				cyrusHome: this.cyrusHome,
+				logger: this.logger,
+				marginMs:
+					Number.isFinite(marginSeconds) && marginSeconds >= 0
+						? marginSeconds * 1000
+						: 120_000,
+			});
+			this.runnerSelectionService.setAvailabilityProvider({
+				isClaudeUnavailable: () =>
+					!this.runnerAvailabilityStore.isAvailable("claude"),
+			});
+			this.runnerFailover = new RunnerFailover({
+				store: this.runnerAvailabilityStore,
+				logger: this.logger,
+				cyrusHome: this.cyrusHome,
+				isEnabled: () => this.runnerSelectionService.isFailoverEnabled(),
+				host: this.createFailoverHost(),
+				// Stored work starts only when start() has finished its setup.
+				deferWake: true,
+				restoreEnabled: () =>
+					process.env.CYRUS_RUNNER_QUEUE_RESTORE?.trim().toLowerCase() !==
+					"off",
+			});
+		}
 		this.runnerSlots = new SessionSemaphore(
 			this.config.maxConcurrentSessions ?? Number.POSITIVE_INFINITY,
 			(message) => this.logger.info(message),
 		);
-		const geminiConcurrencyRaw = process.env.CYRUS_GEMINI_MAX_CONCURRENCY;
-		const geminiConcurrencyParsed = geminiConcurrencyRaw
-			? Number.parseInt(geminiConcurrencyRaw, 10)
-			: 5;
-		const geminiConcurrency =
-			geminiConcurrencyRaw === "0" || geminiConcurrencyRaw === "unlimited"
-				? Number.POSITIVE_INFINITY
-				: Number.isFinite(geminiConcurrencyParsed) &&
-						geminiConcurrencyParsed >= 1
-					? geminiConcurrencyParsed
-					: 5;
 		this.geminiRunnerSlots = new SessionSemaphore(
-			geminiConcurrency,
+			parseRunnerConcurrency(process.env.CYRUS_GEMINI_MAX_CONCURRENCY),
 			(message) => this.logger.info(`[Gemini] ${message}`),
+		);
+		this.claudeRunnerSlots = new SessionSemaphore(
+			parseRunnerConcurrency(process.env.CYRUS_CLAUDE_MAX_CONCURRENCY),
+			(message) => this.logger.info(`[Claude] ${message}`),
 		);
 		this.toolPermissionResolver = new ToolPermissionResolver(
 			this.config,
@@ -732,6 +842,14 @@ export class EdgeWorker extends EventEmitter {
 		// Pre-warm the 30 most recent Claude sessions in the background
 		// so their first query after restart has near-zero cold-start latency.
 		// Disabled by default; opt in with CYRUS_ENABLE_WARM_SESSIONS=1.
+		if (
+			this.isWarmSessionsEnabled() &&
+			Number.isFinite(this.claudeRunnerSlots.currentLimit)
+		) {
+			this.logger.info(
+				`Warm sessions are on: Claude sessions are exempt from CYRUS_CLAUDE_MAX_CONCURRENCY (${this.claudeRunnerSlots.currentLimit}) because a warm runner stays open between turns and would hold its slot for ever. maxConcurrentSessions still applies.`,
+			);
+		}
 		if (this.isWarmSessionsEnabled()) {
 			this.warmupRecentSessions(30).catch((err) => {
 				this.logger.warn("Session warmup failed (non-fatal):", err);
@@ -794,6 +912,11 @@ export class EdgeWorker extends EventEmitter {
 		// Start shared application server (this also starts Cloudflare tunnel if CLOUDFLARE_TOKEN is set)
 		await this.sharedApplicationServer.start();
 		this.deviceHeartbeat.start();
+
+		// Everything the runners need is up (egress proxy, sandbox settings,
+		// shared server): only now start work that was stored before the restart
+		// (limit-parked and slot-queued sessions), in stored order, once.
+		this.runnerFailover.arm();
 	}
 
 	/**
@@ -1002,6 +1125,11 @@ export class EdgeWorker extends EventEmitter {
 			throw new Error(
 				`${label} cannot resume an errored or stopped session automatically`,
 			);
+		if (this.handoffs.has(session.id)) {
+			throw new Error(
+				`${label} session is being handed over to another runner; redeliver shortly`,
+			);
+		}
 		const runner = session.agentRunner;
 		if (runner?.isRunning()) {
 			if (!runner.supportsStreamingInput || !runner.addStreamMessage) {
@@ -1285,6 +1413,8 @@ export class EdgeWorker extends EventEmitter {
 			chatRepositoryProvider,
 			runnerConfigBuilder: this.runnerConfigBuilder,
 			createRunner: (config, chatRunnerType) => {
+				// New chat sessions already got Gemini from buildChatConfig while
+				// Claude is limited; a running chat session is not handed over.
 				const runnerType =
 					chatRunnerType ?? this.runnerSelectionService.getDefaultRunner();
 				return this.createRunnerForType(runnerType, {
@@ -2135,6 +2265,13 @@ export class EdgeWorker extends EventEmitter {
 			try {
 				suggestionAccepted = true;
 				const sessionInfo = await runner.start(taskInstructions);
+				if (!sessionInfo) {
+					// Stopped before it got a slot (stop or shutdown): it never ran.
+					this.logger.info(
+						`GitHub session for ${repoFullName}#${prNumber} was cancelled before it started`,
+					);
+					return;
+				}
 				this.logger.info(`GitHub session started: ${sessionInfo.sessionId}`);
 
 				// A runner that exits before emitting a result still needs a reply.
@@ -2748,6 +2885,13 @@ ${taskSection}`;
 			// Start the session and handle completion
 			try {
 				const sessionInfo = await runner.start(taskInstructions);
+				if (!sessionInfo) {
+					// Stopped before it got a slot (stop or shutdown): it never ran.
+					this.logger.info(
+						`GitLab session for ${projectPath}!${mrIid} was cancelled before it started`,
+					);
+					return;
+				}
 				this.logger.info(`GitLab session started: ${sessionInfo.sessionId}`);
 
 				// When session completes, post the reply back to GitLab
@@ -3109,6 +3253,9 @@ ${taskSection}`;
 	 * Stop the edge worker
 	 */
 	async stop(): Promise<void> {
+		// Stopping the runners below settles queued and in-flight starts; none
+		// of that may remove the stored queue the next boot starts.
+		this.runnerFailover.beginShutdown();
 		this.deviceHeartbeat.stop();
 		// Stop config file watcher
 		await this.configManager.stop();
@@ -3952,13 +4099,16 @@ ${taskSection}`;
 
 		const issueId = message.workItemId;
 
+		// Closed issues must not start waiting work after a usage-limit reset.
+		this.runnerFailover.removeForIssue(issueId, message.workItemIdentifier);
+
 		// Stop all active sessions for this issue
 		const sessions = this.agentSessionManager.getSessionsByIssueId(issueId);
 		for (const session of sessions) {
 			this.logger.info(
 				`Stopping agent runner for ${message.workItemIdentifier} (issue terminal)`,
 			);
-			this.agentSessionManager.requestSessionStop(session.id);
+			this.requestSessionStopOrCancelHandoff(session.id);
 			session.agentRunner?.stop();
 		}
 
@@ -4014,6 +4164,12 @@ ${taskSection}`;
 
 		const issueId = webhook.notification.issue.id;
 
+		// Unassigned work must not start after a usage-limit reset.
+		this.runnerFailover.removeForIssue(
+			issueId,
+			webhook.notification.issue.identifier,
+		);
+
 		// Get cached repository, with fallback to searching sessions
 		let repository = this.getCachedRepository(issueId);
 		if (!repository) {
@@ -4041,7 +4197,7 @@ ${taskSection}`;
 						`Found ${sessions.length} session(s) for unassigned issue ${webhook.notification.issue.identifier} but no repository mapping, stopping sessions without farewell comment`,
 					);
 					for (const session of sessions) {
-						this.agentSessionManager.requestSessionStop(session.id);
+						this.requestSessionStopOrCancelHandoff(session.id);
 						session.agentRunner?.stop();
 					}
 					return;
@@ -4252,6 +4408,9 @@ ${taskSection}`;
 		let delivered = false;
 		for (const session of sortedSessions) {
 			const sessionId = session.id;
+			// A runner being replaced after a usage limit takes no updates; the
+			// new one reads the current issue.
+			if (this.handoffs.has(sessionId)) continue;
 			const existingRunner = session.agentRunner;
 			const isRunning = existingRunner?.isRunning() || false;
 
@@ -4649,6 +4808,8 @@ ${taskSection}`;
 		linearWorkspaceId: string,
 		baseBranchOverrides?: Map<string, string>,
 		routingMethod?: string,
+		/** Restart of parked work: the routing activity was already posted. */
+		skipRoutingActivity = false,
 	): Promise<AgentSessionData> {
 		const repositories = Array.isArray(repositoriesOrSingle)
 			? repositoriesOrSingle
@@ -4709,14 +4870,18 @@ ${taskSection}`;
 				workspace.resolvedBaseBranches?.[repo.id]?.branch ?? repo.baseBranch,
 		}));
 
-		agentSessionManager.createCyrusAgentSession(
-			sessionId,
-			issue.id,
-			issueMinimal,
-			workspace,
-			"linear",
-			repositoryContexts,
-		);
+		// A restored start must not replace a session that already exists (its
+		// entries and runner session ids stay).
+		if (!(skipRoutingActivity && agentSessionManager.getSession(sessionId))) {
+			agentSessionManager.createCyrusAgentSession(
+				sessionId,
+				issue.id,
+				issueMinimal,
+				workspace,
+				"linear",
+				repositoryContexts,
+			);
+		}
 
 		// Register session-to-repo mapping and activity sink (use primary repo)
 		this.sessionRepositories.set(sessionId, primaryRepo.id);
@@ -4726,7 +4891,7 @@ ${taskSection}`;
 		}
 
 		// Post combined routing + base branch activity
-		{
+		if (!skipRoutingActivity) {
 			const repoLines = repositories.map((repo) => {
 				const resolution = workspace.resolvedBaseBranches?.[repo.id];
 				const branch = resolution?.branch ?? repo.baseBranch;
@@ -5006,6 +5171,10 @@ ${taskSection}`;
 		commentBody?: string | null,
 		baseBranchOverrides?: Map<string, string>,
 		routingMethod?: string,
+		/** True when restarting work that waited for a usage-limit reset. */
+		resumedFromWait = false,
+		/** Prompts that arrived while the work was parked. */
+		followUpText = "",
 	): Promise<void> {
 		const sessionId = agentSession.id;
 		const { issue } = agentSession;
@@ -5050,7 +5219,9 @@ ${taskSection}`;
 		const agentSessionManager = this.agentSessionManager;
 
 		// Post instant acknowledgment thought
-		await this.postInstantAcknowledgment(sessionId, linearWorkspaceId);
+		if (!resumedFromWait) {
+			await this.postInstantAcknowledgment(sessionId, linearWorkspaceId);
+		}
 
 		// Create the session using the shared method (pass full repositories array)
 		const sessionData = await this.createCyrusAgentSession(
@@ -5061,6 +5232,7 @@ ${taskSection}`;
 			linearWorkspaceId,
 			baseBranchOverrides,
 			routingMethod,
+			resumedFromWait,
 		);
 
 		// Destructure the session data (excluding allowedTools which we'll build with promptType)
@@ -5073,159 +5245,239 @@ ${taskSection}`;
 			allowedDirectories,
 		} = sessionData;
 
-		// Fetch labels early (needed for system prompt and runner selection)
-		const labels = await this.fetchIssueLabels(fullIssue);
-
-		log.info(`Starting agent session for issue ${fullIssue.identifier}`);
-
-		// Build and start Claude with initial prompt using full issue (streaming mode)
-		log.info(`Building initial prompt for issue ${fullIssue.identifier}`);
+		// From here until the runner is attached, a stop for this session cancels
+		// the start (with the failover on or off) and prompts are held for it.
+		let startRecordOwned = this.beginStartInProgress(sessionId);
 		try {
-			// Create input for unified prompt assembly
-			const input: PromptAssemblyInput = {
-				session,
-				fullIssue,
-				repositories,
-				repository: primaryRepo,
-				userComment: commentBody || "", // Empty for delegation, present for mentions
-				attachmentManifest: attachmentResult.manifest,
-				guidance: guidance || undefined,
+			// Fetch labels early (needed for system prompt and runner selection)
+			const labels = await this.fetchIssueLabels(fullIssue);
+
+			// Usage limits: a default choice of Claude already moved to Gemini in
+			// runner selection; work that needs a limited runner waits for the reset.
+			if (isMentionTriggered) recordTurnPrompt(session, commentBody ?? "");
+			const startPayload = {
 				agentSession,
-				labels,
-				isNewSession: true,
-				isStreaming: false, // Not yet streaming
-				isMentionTriggered: isMentionTriggered || false,
-				isLabelBasedPromptRequested: isLabelBasedPromptRequested || false,
-				resolvedBaseBranches: sessionData.workspace.resolvedBaseBranches,
+				repositoryIds: repositories.map((r) => r.id),
 				linearWorkspaceId,
+				guidance: guidance ?? null,
+				commentBody: commentBody ?? null,
+				baseBranchOverrides: baseBranchOverrides
+					? [...baseBranchOverrides.entries()]
+					: [],
+				routingMethod: routingMethod ?? null,
+				// For the check before a restored start (still delegated?).
+				delegateId: delegateIdOf(fullIssue) ?? null,
 			};
+			// A stop must not park the work again.
+			if (this.isHandoffCancelled(sessionId)) {
+				log.info(`Start of ${sessionId} was cancelled; not parking it again`);
+				return;
+			}
+			const availabilityPlan = await this.planRunnerAvailability({
+				session,
+				repository: primaryRepo,
+				sessionId,
+				labels,
+				description: fullIssue.description || undefined,
+				isNewSession: true,
+				fromWake: resumedFromWait,
+				waitKind: "start",
+				waitPayload: startPayload,
+			});
+			if (availabilityPlan.action === "wait") return;
 
-			// Use unified prompt assembly
-			const assembly = await this.assemblePrompt(input);
+			log.info(`Starting agent session for issue ${fullIssue.identifier}`);
 
-			// Get systemPromptVersion for tracking (TODO: add to PromptAssembly metadata)
-			let systemPromptVersion: string | undefined;
-			let promptType:
-				| "debugger"
-				| "builder"
-				| "scoper"
-				| "orchestrator"
-				| "graphite-orchestrator"
-				| undefined;
-
-			if (!isMentionTriggered || isLabelBasedPromptRequested) {
-				const systemPromptResult = await this.determineSystemPromptFromLabels(
+			// Build and start Claude with initial prompt using full issue (streaming mode)
+			log.info(`Building initial prompt for issue ${fullIssue.identifier}`);
+			try {
+				// Create input for unified prompt assembly
+				const input: PromptAssemblyInput = {
+					session,
+					fullIssue,
+					repositories,
+					repository: primaryRepo,
+					userComment: commentBody || "", // Empty for delegation, present for mentions
+					attachmentManifest: attachmentResult.manifest,
+					guidance: guidance || undefined,
+					agentSession,
 					labels,
-					primaryRepo,
-				);
-				systemPromptVersion = systemPromptResult?.version;
-				promptType = systemPromptResult?.type;
+					isNewSession: true,
+					isStreaming: false, // Not yet streaming
+					isMentionTriggered: isMentionTriggered || false,
+					isLabelBasedPromptRequested: isLabelBasedPromptRequested || false,
+					resolvedBaseBranches: sessionData.workspace.resolvedBaseBranches,
+					linearWorkspaceId,
+				};
 
-				// Post thought about system prompt selection
-				if (assembly.systemPrompt) {
-					await this.postSystemPromptSelectionThought(
-						sessionId,
+				// Use unified prompt assembly
+				const assembly = await this.assemblePrompt(input);
+
+				// Get systemPromptVersion for tracking (TODO: add to PromptAssembly metadata)
+				let systemPromptVersion: string | undefined;
+				let promptType:
+					| "debugger"
+					| "builder"
+					| "scoper"
+					| "orchestrator"
+					| "graphite-orchestrator"
+					| undefined;
+
+				if (!isMentionTriggered || isLabelBasedPromptRequested) {
+					const systemPromptResult = await this.determineSystemPromptFromLabels(
 						labels,
-						linearWorkspaceId,
-						primaryRepo.id,
+						primaryRepo,
+					);
+					systemPromptVersion = systemPromptResult?.version;
+					promptType = systemPromptResult?.type;
+
+					// Post thought about system prompt selection
+					if (assembly.systemPrompt) {
+						await this.postSystemPromptSelectionThought(
+							sessionId,
+							labels,
+							linearWorkspaceId,
+							primaryRepo.id,
+						);
+					}
+				}
+
+				// Build allowed tools list with Linear MCP tools (now with prompt type context)
+				const allowedTools = this.buildAllowedTools(repositories, promptType);
+				const disallowedTools = this.buildDisallowedTools(
+					repositories,
+					promptType,
+				);
+
+				log.debug(
+					`Configured allowed tools for ${fullIssue.identifier}:`,
+					allowedTools,
+				);
+				if (disallowedTools.length > 0) {
+					log.debug(
+						`Configured disallowed tools for ${fullIssue.identifier}:`,
+						disallowedTools,
 					);
 				}
-			}
 
-			// Build allowed tools list with Linear MCP tools (now with prompt type context)
-			const allowedTools = this.buildAllowedTools(repositories, promptType);
-			const disallowedTools = this.buildDisallowedTools(
-				repositories,
-				promptType,
-			);
+				// Create agent runner with system prompt from assembly
+				// buildAgentRunnerConfig now determines runner type from labels internally
+				const { config: runnerConfig, runnerType } =
+					await this.buildAgentRunnerConfig(
+						session,
+						primaryRepo,
+						sessionId,
+						assembly.systemPrompt,
+						allowedTools,
+						allowedDirectories,
+						disallowedTools,
+						undefined, // resumeSessionId
+						labels, // Pass labels for runner selection and model override
+						fullIssue.description || undefined, // Description tags can override label selectors
+						undefined, // maxTurns
+						linearWorkspaceId,
+						this.buildSkillSessionContext(primaryRepo, fullIssue, session),
+						"linear",
+						this.toolPermissionResolver.hasPromptScopedToolPolicy(
+							repositories,
+							promptType,
+						),
+					);
 
-			log.debug(
-				`Configured allowed tools for ${fullIssue.identifier}:`,
-				allowedTools,
-			);
-			if (disallowedTools.length > 0) {
 				log.debug(
-					`Configured disallowed tools for ${fullIssue.identifier}:`,
-					disallowedTools,
+					`Label-based runner selection for new session: ${runnerType} (session ${sessionId})`,
 				);
-			}
 
-			// Create agent runner with system prompt from assembly
-			// buildAgentRunnerConfig now determines runner type from labels internally
-			const { config: runnerConfig, runnerType } =
-				await this.buildAgentRunnerConfig(
-					session,
-					primaryRepo,
+				// A stop while stored work starts cancels the start; no await between
+				// this check and the attach, so a stop cannot slip in.
+				if (this.isHandoffCancelled(sessionId)) {
+					log.info(
+						`Start of ${sessionId} was cancelled; not starting a runner`,
+					);
+					return;
+				}
+				const runner = this.createRunnerForType(runnerType, runnerConfig);
+
+				// Store runner by comment ID
+				agentSessionManager.addAgentRunner(sessionId, runner);
+				this.markHandoffAttached(sessionId);
+
+				// Save state after mapping changes
+				await this.savePersistedState();
+
+				// Emit events using full issue (core Issue type)
+				this.emit("session:started", fullIssue.id, fullIssue, primaryRepo.id);
+				this.config.handlers?.onSessionStart?.(
+					fullIssue.id,
+					fullIssue,
+					primaryRepo.id,
+				);
+
+				// Update runner with version information (if available)
+				// Note: updatePromptVersions is specific to ClaudeRunner
+				if (
+					systemPromptVersion &&
+					"updatePromptVersions" in runner &&
+					typeof runner.updatePromptVersions === "function"
+				) {
+					runner.updatePromptVersions({
+						systemPromptVersion,
+					});
+				}
+
+				// Log metadata for debugging
+				log.debug(
+					`Initial prompt built successfully - components: ${assembly.metadata.components.join(", ")}, type: ${assembly.metadata.promptType}, length: ${assembly.userPrompt.length} characters`,
+				);
+
+				// Prompts that arrived while the work started go into this run.
+				const heldFollowUps = formatFollowUps(this.takeHeldPrompts(sessionId));
+				const userPrompt = [assembly.userPrompt, followUpText, heldFollowUps]
+					.filter(Boolean)
+					.join("\n\n");
+				// The runner is attached: later prompts go to it through the normal path.
+				startRecordOwned = this.endOwnedStartRecord(
 					sessionId,
-					assembly.systemPrompt,
-					allowedTools,
-					allowedDirectories,
-					disallowedTools,
-					undefined, // resumeSessionId
-					labels, // Pass labels for runner selection and model override
-					fullIssue.description || undefined, // Description tags can override label selectors
-					undefined, // maxTurns
-					linearWorkspaceId,
-					this.buildSkillSessionContext(primaryRepo, fullIssue, session),
-					"linear",
-					this.toolPermissionResolver.hasPromptScopedToolPolicy(
-						repositories,
-						promptType,
-					),
+					startRecordOwned,
 				);
-
-			log.debug(
-				`Label-based runner selection for new session: ${runnerType} (session ${sessionId})`,
-			);
-
-			const runner = this.createRunnerForType(runnerType, runnerConfig);
-
-			// Store runner by comment ID
-			agentSessionManager.addAgentRunner(sessionId, runner);
-
-			// Save state after mapping changes
-			await this.savePersistedState();
-
-			// Emit events using full issue (core Issue type)
-			this.emit("session:started", fullIssue.id, fullIssue, primaryRepo.id);
-			this.config.handlers?.onSessionStart?.(
-				fullIssue.id,
-				fullIssue,
-				primaryRepo.id,
-			);
-
-			// Update runner with version information (if available)
-			// Note: updatePromptVersions is specific to ClaudeRunner
-			if (
-				systemPromptVersion &&
-				"updatePromptVersions" in runner &&
-				typeof runner.updatePromptVersions === "function"
-			) {
-				runner.updatePromptVersions({
-					systemPromptVersion,
-				});
+				// A session whose start waits for a runner slot is stored, so a
+				// restart does not lose it.
+				const journaled = this.journalIfQueued(
+					runnerType,
+					session,
+					sessionId,
+					"start",
+					startPayload,
+				);
+				if (resumedFromWait) {
+					this.startDetached(runner, userPrompt, sessionId, runnerType, log);
+					return;
+				}
+				// Start session - use streaming mode if supported for ability to add messages later
+				try {
+					if (runner.supportsStreamingInput && runner.startStreaming) {
+						log.debug(`Starting streaming session`);
+						const sessionInfo = await runner.startStreaming(userPrompt);
+						log.debug(`Streaming session started: ${sessionInfo?.sessionId}`);
+					} else {
+						log.debug(`Starting non-streaming session`);
+						const sessionInfo = await runner.start(userPrompt);
+						log.debug(
+							`Non-streaming session started: ${sessionInfo?.sessionId}`,
+						);
+					}
+				} finally {
+					// The start ended or failed: nothing is left to restore.
+					if (journaled) this.settleStart(sessionId);
+				}
+				// Note: AgentSessionManager will be initialized automatically when the first system message
+				// is received via handleClaudeMessage() callback
+			} catch (error) {
+				log.error(`Error in prompt building/starting:`, error);
+				throw error;
 			}
-
-			// Log metadata for debugging
-			log.debug(
-				`Initial prompt built successfully - components: ${assembly.metadata.components.join(", ")}, type: ${assembly.metadata.promptType}, length: ${assembly.userPrompt.length} characters`,
-			);
-
-			// Start session - use streaming mode if supported for ability to add messages later
-			if (runner.supportsStreamingInput && runner.startStreaming) {
-				log.debug(`Starting streaming session`);
-				const sessionInfo = await runner.startStreaming(assembly.userPrompt);
-				log.debug(`Streaming session started: ${sessionInfo.sessionId}`);
-			} else {
-				log.debug(`Starting non-streaming session`);
-				const sessionInfo = await runner.start(assembly.userPrompt);
-				log.debug(`Non-streaming session started: ${sessionInfo.sessionId}`);
-			}
-			// Note: AgentSessionManager will be initialized automatically when the first system message
-			// is received via handleClaudeMessage() callback
-		} catch (error) {
-			log.error(`Error in prompt building/starting:`, error);
-			throw error;
+		} finally {
+			startRecordOwned = this.endOwnedStartRecord(sessionId, startRecordOwned);
 		}
 	}
 
@@ -5247,6 +5499,9 @@ ${taskSection}`;
 		log.info(
 			`Received stop signal for agent activity session ${agentSessionId}`,
 		);
+
+		// Work waiting for a usage-limit reset must not start after a stop.
+		this.runnerFailover.removeForSession(agentSessionId);
 
 		// Find the session in the single session manager
 		const foundSession = this.agentSessionManager.getSession(agentSessionId);
@@ -5286,7 +5541,7 @@ ${taskSection}`;
 
 		if (isDoubleStop || !supportsInterrupt) {
 			// Either a second stop within window, or a non-warm runner — full kill
-			this.agentSessionManager.requestSessionStop(agentSessionId);
+			this.requestSessionStopOrCancelHandoff(agentSessionId);
 			if (existingRunner) {
 				existingRunner.stop();
 				log.info(
@@ -5812,7 +6067,7 @@ ${taskSection}`;
 		// Stop all agent runners for this issue
 		for (const session of sessions) {
 			this.logger.info(`Stopping agent runner for issue ${issue.identifier}`);
-			this.agentSessionManager.requestSessionStop(session.id);
+			this.requestSessionStopOrCancelHandoff(session.id);
 			session.agentRunner?.stop();
 		}
 
@@ -5832,6 +6087,617 @@ ${taskSection}`;
 		);
 	}
 
+	// ---------------------------------------------------------------------
+	// Claude <-> Gemini usage-limit failover (docs/RUNNER_FAILOVER.md)
+	// ---------------------------------------------------------------------
+
+	/** True when a runner of this type would have to wait for a slot to start. */
+	private startWillQueue(runnerType: RunnerType): boolean {
+		const full = (s: SessionSemaphore) => s.active >= s.currentLimit;
+		return (
+			full(this.runnerSlots) ||
+			(runnerType === "gemini" && full(this.geminiRunnerSlots)) ||
+			(runnerType === "claude" &&
+				!this.isWarmSessionsEnabled() &&
+				full(this.claudeRunnerSlots))
+		);
+	}
+
+	/**
+	 * Store a session whose runner start is about to wait for a slot, so a
+	 * restart does not lose it. Removed at the runner's first message.
+	 */
+	private journalIfQueued(
+		runnerType: RunnerType,
+		session: CyrusAgentSession,
+		sessionId: string,
+		kind: "start" | "resume",
+		payload: Record<string, unknown>,
+	): boolean {
+		if (!this.startWillQueue(runnerType)) return false;
+		this.runnerFailover.journalQueuedStart({
+			kind,
+			sessionId,
+			issueId: session.issueContext?.issueId ?? session.issueId,
+			issueIdentifier: session.issueContext?.issueIdentifier,
+			payload,
+		});
+		return true;
+	}
+
+	/**
+	 * Start a runner without waiting for the session to end (start() resolves
+	 * only then). A failure to start is reported on the issue; when the start
+	 * has ended or failed nothing is left to restore after a restart.
+	 */
+	private startDetached(
+		runner: IAgentRunner,
+		prompt: string,
+		sessionId: string,
+		runnerType: string,
+		log: ILogger,
+	): void {
+		const started =
+			runner.supportsStreamingInput && runner.startStreaming
+				? runner.startStreaming(prompt)
+				: runner.start(prompt);
+		void started
+			.catch(async (error: unknown) => {
+				log.error(`Failed to start ${runnerType} runner:`, error);
+				await this.agentSessionManager
+					.createErrorActivity(
+						sessionId,
+						`Could not continue on ${runnerType}: ${error instanceof Error ? error.message : String(error)}`,
+					)
+					.catch(() => undefined);
+			})
+			.finally(() => this.settleStart(sessionId));
+	}
+
+	private beginHandoff(sessionId: string, forStart = false): void {
+		if (!this.handoffs.has(sessionId)) {
+			this.handoffs.set(sessionId, {
+				cancelled: false,
+				attached: false,
+				held: [],
+				forStart,
+			});
+		}
+	}
+
+	/** Hold a prompt back while the session is being handed over. */
+	private holdPromptDuringHandoff(
+		sessionId: string,
+		prompt: HeldPrompt,
+	): boolean {
+		let handoff = this.handoffs.get(sessionId);
+		if (!handoff) {
+			// A start is in progress (stored work being started, or a runner that
+			// waits for a slot): the prompt goes to the run that is starting, not
+			// to a second runner.
+			if (!this.runnerFailover.isStarting(sessionId)) return false;
+			this.beginHandoff(sessionId, true);
+			handoff = this.handoffs.get(sessionId);
+			if (!handoff) return false;
+		}
+		// Safety net: a cancelled start record with no start under way has no
+		// owner that would end it; it must never swallow prompts.
+		if (
+			handoff.forStart &&
+			handoff.cancelled &&
+			!this.runnerFailover.isStarting(sessionId)
+		) {
+			this.handoffs.delete(sessionId);
+			return false;
+		}
+		handoff.held.push(prompt);
+		this.logger.info(
+			`Holding a prompt for session ${sessionId} until the handoff to the new runner is done`,
+		);
+		return true;
+	}
+
+	/**
+	 * A stop signal during a handoff cancels it as long as the new runner is not
+	 * attached yet. Returns true when it did (nothing is left to stop, and no
+	 * stop flag must be set: no result would ever consume it).
+	 */
+	private cancelHandoff(sessionId: string): boolean {
+		const handoff = this.handoffs.get(sessionId);
+		if (!handoff || handoff.attached) return false;
+		handoff.cancelled = true;
+		handoff.held = [];
+		this.logger.info(`Handoff for session ${sessionId} cancelled by a stop`);
+		return true;
+	}
+
+	private requestSessionStopOrCancelHandoff(sessionId: string): void {
+		if (this.cancelHandoff(sessionId)) return;
+		// The stop flag is consumed by the final result of a running runner. With
+		// no runner running (parked work, a runner still queued for a slot) no
+		// result would ever consume it, and the next run would inherit it.
+		const runner = this.agentSessionManager.getSession(sessionId)?.agentRunner;
+		if (!runner?.isRunning()) {
+			this.logger.info(
+				`Stop for session ${sessionId} with no running runner: no stop flag set`,
+			);
+			return;
+		}
+		this.agentSessionManager.requestSessionStop(sessionId);
+	}
+
+	/**
+	 * The start of a session's runner ended (first message, end, failure, work
+	 * parked again or removed). Prompts held while it started are delivered
+	 * through the normal path, or dropped when the work was removed.
+	 */
+	private onStartEnded(
+		sessionId: string,
+		reason:
+			| "started"
+			| "settled"
+			| "failed"
+			| "parked"
+			| "removed"
+			| "cancelled",
+	): void {
+		const handoff = this.handoffs.get(sessionId);
+		if (!handoff?.forStart) return;
+		if (reason === "cancelled" && !handoff.attached) {
+			// A stop, unassignment or closed issue removed the stored work while
+			// it is being started: record the cancellation (the start checks it
+			// before it attaches a runner) and drop what was held. The record is
+			// ended by the code that owns the start.
+			handoff.cancelled = true;
+			handoff.held = [];
+			return;
+		}
+		if (reason === "removed" || reason === "cancelled") {
+			this.handoffs.delete(sessionId);
+			return;
+		}
+		this.endHandoff(sessionId);
+	}
+
+	/**
+	 * Register a start or resume that is under way (a stop cancels it, prompts
+	 * are held for it). Returns true when this call created the record, which
+	 * the caller then ends; a record that exists belongs to someone else.
+	 */
+	private beginStartInProgress(sessionId: string): boolean {
+		if (this.handoffs.has(sessionId)) return false;
+		this.beginHandoff(sessionId, true);
+		return true;
+	}
+
+	/** End a start record this caller created (no-op when it did not). */
+	private endOwnedStartRecord(sessionId: string, owned: boolean): boolean {
+		if (!owned) return false;
+		const handoff = this.handoffs.get(sessionId);
+		if (handoff?.forStart) this.endHandoff(sessionId);
+		return false;
+	}
+
+	/** The start of a stored session's runner ended: nothing left to restore. */
+	private settleStart(sessionId: string): void {
+		this.runnerFailover.startSettled(sessionId);
+		// A cancelled start has no owner that would end its record.
+		const handoff = this.handoffs.get(sessionId);
+		if (handoff?.forStart && handoff.cancelled) this.handoffs.delete(sessionId);
+	}
+
+	private isHandoffCancelled(sessionId: string): boolean {
+		return this.handoffs.get(sessionId)?.cancelled === true;
+	}
+
+	private markHandoffAttached(sessionId: string): void {
+		const handoff = this.handoffs.get(sessionId);
+		if (handoff) handoff.attached = true;
+	}
+
+	/** Take the prompts held so far (they go into the new runner's prompt). */
+	private takeHeldPrompts(sessionId: string): HeldPrompt[] {
+		const handoff = this.handoffs.get(sessionId);
+		if (!handoff) return [];
+		return handoff.held.splice(0);
+	}
+
+	/**
+	 * The handoff is over. Prompts still held (the handoff was cancelled, parked
+	 * or failed, or one arrived in the last instant) go through the normal path.
+	 */
+	private endHandoff(sessionId: string): void {
+		const handoff = this.handoffs.get(sessionId);
+		this.handoffs.delete(sessionId);
+		if (!handoff || handoff.held.length === 0) return;
+		const session = this.agentSessionManager.getSession(sessionId);
+		const repoId = this.sessionRepositories.get(sessionId);
+		const repository = repoId ? this.repositories.get(repoId) : undefined;
+		if (!session || !repository) return;
+		const prompts = handoff.held;
+		void (async () => {
+			for (const p of prompts) {
+				await this.resumeAgentSession(
+					session,
+					repository,
+					sessionId,
+					this.agentSessionManager,
+					p.promptBody,
+					p.attachmentManifest ?? "",
+					false,
+					p.additionalAllowedDirectories ?? [],
+					p.linearWorkspaceId,
+					p.maxTurns,
+					p.commentAuthor,
+					p.commentTimestamp,
+				);
+			}
+		})().catch((error) => {
+			this.logger.error(
+				`Failed to deliver prompts held during the handoff of ${sessionId}:`,
+				error,
+			);
+		});
+	}
+
+	private createFailoverHost(): FailoverHost {
+		return {
+			getSessionInfo: (sessionId) => {
+				const session = this.agentSessionManager.getSession(sessionId);
+				if (!session) return undefined;
+				return {
+					issueId: session.issueContext?.issueId ?? session.issueId,
+					issueIdentifier: session.issueContext?.issueIdentifier,
+					// Mid-session handoff is for Linear issue sessions only.
+					handoffCapable:
+						session.issueContext?.trackerId === "linear" &&
+						this.sessionRepositories.has(sessionId),
+				};
+			},
+			isStopRequested: (sessionId) =>
+				this.agentSessionManager.isSessionStopRequested(sessionId),
+			suspendSession: async (sessionId) => {
+				// Registered before the first await: from here on prompts are held
+				// back and a stop signal cancels the handoff.
+				this.beginHandoff(sessionId);
+				await this.agentSessionManager.prepareForRunnerHandoff(sessionId);
+				this.agentSessionManager.getSession(sessionId)?.agentRunner?.stop();
+			},
+			endHandoff: (sessionId) => this.endHandoff(sessionId),
+			onStartEnded: (sessionId, reason) => this.onStartEnded(sessionId, reason),
+			validateWork: (work) => this.validateWaitingWork(work),
+			resumeAfterLimit: async (sessionId) => {
+				const session = this.agentSessionManager.getSession(sessionId);
+				const repoId = this.sessionRepositories.get(sessionId);
+				const repository = repoId ? this.repositories.get(repoId) : undefined;
+				if (!session || !repository) {
+					throw new Error(`Cannot hand over unknown session ${sessionId}`);
+				}
+				await this.resumeAgentSession(
+					session,
+					repository,
+					sessionId,
+					this.agentSessionManager,
+					"",
+					"",
+					false,
+					[],
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					{ afterLimit: true },
+				);
+			},
+			startWaiting: (work) => this.startWaitingWork(work),
+			postNote: (sessionId, text) =>
+				this.agentSessionManager.createThoughtActivity(sessionId, text),
+			postError: (sessionId, text) =>
+				this.agentSessionManager.createErrorActivity(sessionId, text),
+		};
+	}
+
+	/**
+	 * Check stored work before it starts: the issue must still be open and, for
+	 * work that came from a delegation, still delegated to the same agent.
+	 * Reading the issue can fail transiently; that throws and the start is
+	 * retried later. Nothing is changed on the issue.
+	 */
+	private async validateWaitingWork(
+		work: WaitingWork,
+	): Promise<{ ok: true } | { ok: false; reason: string }> {
+		const p = work.payload as Record<string, any>;
+		const issueId =
+			work.issueId ?? (p.agentSession?.issue?.id as string | undefined);
+		const repoId =
+			(p.repositoryId as string | undefined) ??
+			(p.repositoryIds as string[] | undefined)?.[0] ??
+			this.sessionRepositories.get(work.sessionId);
+		const repository = repoId ? this.repositories.get(repoId) : undefined;
+		const workspaceId =
+			(p.linearWorkspaceId as string | undefined) ??
+			(repository ? requireLinearWorkspaceId(repository) : undefined);
+		if (!issueId || !workspaceId) return { ok: true }; // nothing to check against
+		const tracker = this.issueTrackers.get(workspaceId);
+		if (!tracker) {
+			throw new Error(`No issue tracker for workspace ${workspaceId}`);
+		}
+		// A hanging call must not block the rest of the wake; a timeout is a
+		// transient failure like any other (the entry stays stored).
+		const issue = await withTimeout(
+			async () => {
+				try {
+					return await tracker.fetchIssue(issueId);
+				} catch (error) {
+					if (isIssueGone(error)) throw new IssueGoneError();
+					throw error;
+				}
+			},
+			VALIDATION_FETCH_TIMEOUT_MS,
+			`Reading issue ${issueId} timed out`,
+		).catch((error) => {
+			if (error instanceof IssueGoneError) return null;
+			throw error;
+		});
+		if (!issue) {
+			return { ok: false, reason: "the issue no longer exists" };
+		}
+		const state = await withTimeout(
+			async () => issue.state,
+			VALIDATION_FETCH_TIMEOUT_MS,
+			`Reading the state of issue ${issueId} timed out`,
+		);
+		if (state?.type === "completed" || state?.type === "canceled") {
+			return { ok: false, reason: `the issue is ${state.type}` };
+		}
+		const delegateAtPark = p.delegateId as string | null | undefined;
+		if (delegateAtPark && delegateIdOf(issue) !== delegateAtPark) {
+			return { ok: false, reason: "the issue is no longer delegated to Cyrus" };
+		}
+		return { ok: true };
+	}
+
+	/** Start work that waited for a runner (after the reset or a restart). */
+	private async startWaitingWork(work: WaitingWork): Promise<unknown> {
+		// Until the runner is attached, prompts are held for it and a stop
+		// cancels the start.
+		this.beginHandoff(work.sessionId, true);
+		try {
+			return await this.startWaitingWorkInner(work);
+		} finally {
+			this.endHandoff(work.sessionId);
+		}
+	}
+
+	private async startWaitingWorkInner(work: WaitingWork): Promise<unknown> {
+		const p = work.payload as Record<string, any>;
+		const followUps = (
+			Array.isArray(p.followUps) ? p.followUps : []
+		) as WaitingPrompt[];
+		if (work.kind === "start") {
+			const repositories = ((p.repositoryIds as string[]) ?? [])
+				.map((id) => this.repositories.get(id))
+				.filter((r): r is RepositoryConfig => Boolean(r));
+			if (repositories.length === 0 || !p.agentSession) {
+				this.logger.warn(
+					`Dropping waiting start for session ${work.sessionId}: repository or session data missing`,
+				);
+				return "dropped";
+			}
+			await this.initializeAgentRunner(
+				p.agentSession,
+				repositories,
+				p.linearWorkspaceId,
+				p.guidance ?? undefined,
+				p.commentBody ?? undefined,
+				new Map<string, string>(p.baseBranchOverrides ?? []),
+				p.routingMethod ?? undefined,
+				true,
+				formatFollowUps(followUps),
+			);
+			return undefined;
+		}
+		const session = this.agentSessionManager.getSession(work.sessionId);
+		const repoId =
+			(p.repositoryId as string | undefined) ??
+			this.sessionRepositories.get(work.sessionId);
+		const repository = repoId ? this.repositories.get(repoId) : undefined;
+		if (!session || !repository) {
+			this.logger.warn(
+				`Dropping waiting resume for session ${work.sessionId}: session or repository is gone`,
+			);
+			return "dropped";
+		}
+		// Every prompt that arrived while the work waited goes into one run.
+		const prompts = [promptOf(p), ...followUps].filter(
+			(x) => x.promptBody || x.attachmentManifest,
+		);
+		await this.resumeAgentSession(
+			session,
+			repository,
+			work.sessionId,
+			this.agentSessionManager,
+			prompts
+				.map((x) => x.promptBody)
+				.filter(Boolean)
+				.join("\n\n"),
+			prompts
+				.map((x) => x.attachmentManifest)
+				.filter(Boolean)
+				.join("\n"),
+			Boolean(p.isNewSession),
+			p.additionalAllowedDirectories ?? [],
+			p.linearWorkspaceId,
+			p.maxTurns,
+			p.commentAuthor,
+			p.commentTimestamp,
+			{ afterLimit: Boolean(p.afterLimit), fromWait: true },
+		);
+		return undefined;
+	}
+
+	/**
+	 * Decide whether a session may start/continue on the runner it would use,
+	 * must be handed to the other runner, or must wait for a reset.
+	 *
+	 * - New session: runner selection already moves a default choice of Claude
+	 *   to Gemini while Claude is limited; an explicit choice stays and waits.
+	 * - Existing session on a limited runner: handed over to the other runner
+	 *   unless it has an explicit selector for it, or the other is limited too.
+	 */
+	private async planRunnerAvailability(args: {
+		session: CyrusAgentSession;
+		repository: RepositoryConfig;
+		sessionId: string;
+		labels: string[];
+		description?: string;
+		isNewSession: boolean;
+		waitKind: "start" | "resume";
+		waitPayload: Record<string, unknown>;
+		/** Called from the wake-up of parked work (not a new request). */
+		fromWake?: boolean;
+		/** Prompt of the turn a usage limit interrupted (goes to the new runner). */
+		interruptedPrompt?: string;
+	}): Promise<
+		| { action: "proceed" }
+		| { action: "wait" }
+		| {
+				action: "handoff";
+				to: "claude" | "gemini";
+				section: string;
+				/** Note for the issue; posted by the caller once the handoff is certain. */
+				note?: string;
+				/** Takes the session metadata back when the handoff is cancelled. */
+				revert?: () => void;
+		  }
+	> {
+		if (!this.runnerFailover.isEnabled()) return { action: "proceed" };
+		const { session, sessionId } = args;
+		const failover = this.runnerFailover;
+		// Work for this session is already parked: keep a new prompt with it
+		// (one entry, one runner) instead of starting something in parallel.
+		if (!args.fromWake && failover.hasWaiting(sessionId)) {
+			if (args.waitKind === "resume") {
+				failover.appendFollowUp(sessionId, promptOf(args.waitPayload));
+			}
+			return { action: "wait" };
+		}
+		const sel = this.runnerSelectionService.determineRunnerSelection(
+			args.labels,
+			args.description,
+			args.repository.runner || args.repository.defaultProvider,
+		);
+		const handoff = session.metadata?.runnerHandoff;
+		const existing = !args.isNewSession
+			? (handoff?.to ??
+				(session.claudeSessionId
+					? "claude"
+					: session.geminiSessionId
+						? "gemini"
+						: undefined))
+			: undefined;
+		const current: "claude" | "gemini" | undefined = existing
+			? existing
+			: sel.runnerType === "claude" || sel.runnerType === "gemini"
+				? sel.runnerType
+				: undefined;
+		const label = (r: string) => (r === "claude" ? "Claude" : "Gemini");
+		const buildSection = (stoppedRunner: string): string => {
+			const tail = this.agentSessionManager.getRecentAssistantText(sessionId);
+			return [
+				"<handoff>",
+				`An earlier agent was working on this issue in this same worktree and was stopped by a ${label(stoppedRunner)} usage limit. You are taking over; do not start over.`,
+				"Before changing anything, inspect the current state: run `git status`, `git log`, and the diff against the base branch, and look for an open pull request for this branch. Continue from where the earlier work stopped.",
+				...(args.interruptedPrompt
+					? [
+							"<interrupted_request>",
+							"The earlier agent was working on this request when it was stopped:",
+							args.interruptedPrompt,
+							"</interrupted_request>",
+						]
+					: []),
+				...(tail.length > 0
+					? [
+							"<earlier_agent_recent_messages>",
+							...tail,
+							"</earlier_agent_recent_messages>",
+						]
+					: []),
+				"</handoff>",
+			].join("\n");
+		};
+
+		// A runner must never start without context: when the session was handed
+		// to a runner that has no session id of its own for it (the handoff was
+		// cancelled in the middle, its start failed, or it was restored after a
+		// restart), the run is a new run with the full new-session prompt and the
+		// handoff section.
+		if (
+			handoff?.to &&
+			existing === handoff.to &&
+			!(handoff.to === "gemini"
+				? session.geminiSessionId
+				: session.claudeSessionId) &&
+			!failover.isUnavailable(handoff.to)
+		) {
+			return {
+				action: "handoff",
+				to: handoff.to,
+				section: buildSection(handoff.from),
+			};
+		}
+		if (!current || !failover.isUnavailable(current)) {
+			return { action: "proceed" };
+		}
+
+		const otherRunner = current === "claude" ? "gemini" : "claude";
+		const explicitCurrent = sel.explicit && sel.runnerType === current;
+
+		if (existing && !explicitCurrent && !failover.isUnavailable(otherRunner)) {
+			// Hand the session over to the other runner.
+			const entry = this.runnerAvailabilityStore.read().unavailable[current];
+			const resetClock = entry ? formatUtcClock(Date.parse(entry.until)) : "";
+			const model =
+				this.runnerSelectionService.getDefaultModelForRunner(otherRunner);
+			const previousHandoff = session.metadata?.runnerHandoff;
+			session.metadata = {
+				...session.metadata,
+				runnerHandoff: { from: current, to: otherRunner, at: Date.now() },
+			};
+			const section = buildSection(current);
+			const note = `${label(current)} usage limit reached (${entry?.limitName ?? "usage limit"}${resetClock ? `, resets ${resetClock}` : ""}). Continuing on ${label(otherRunner)} (${model}).`;
+			const revert = () => {
+				session.metadata = {
+					...session.metadata,
+					runnerHandoff: previousHandoff,
+				};
+			};
+			return { action: "handoff", to: otherRunner, section, note, revert };
+		}
+
+		// Wait for the reset. Work pinned to one runner waits for that runner;
+		// otherwise it waits for whichever runner comes back first.
+		const bothLimited = !explicitCurrent && failover.isUnavailable(otherRunner);
+		await failover.waitFor(
+			{
+				kind: args.waitKind,
+				sessionId,
+				issueId: session.issueContext?.issueId ?? session.issueId,
+				issueIdentifier: session.issueContext?.issueIdentifier,
+				requiredRunner: bothLimited ? undefined : current,
+				payload: args.waitPayload,
+			},
+			{
+				fromWake: args.fromWake,
+				note: (wakeAt) =>
+					bothLimited
+						? `Claude and Gemini are both at their usage limit. This work continues automatically at about ${formatUtcClock(wakeAt)}.`
+						: `${label(current)} is at its usage limit and this work asks for it. This work continues automatically at about ${formatUtcClock(wakeAt)}.`,
+			},
+		);
+		return { action: "wait" };
+	}
+
 	/**
 	 * Handle Claude messages
 	 */
@@ -5839,8 +6705,71 @@ ${taskSection}`;
 		sessionId: string,
 		message: SDKMessage,
 		_repositoryId: string,
+		origin?: RunnerOrigin,
 	): Promise<void> {
+		if (origin?.superseded) return; // this run was replaced after a usage limit
+		// Parked work that has produced its first message has really started.
+		if (this.runnerFailover.isStarting(sessionId)) {
+			this.runnerFailover.markStarted(sessionId);
+		}
+		const runner =
+			origin?.runnerType === "claude" || origin?.runnerType === "gemini"
+				? origin.runnerType
+				: undefined;
+		if (runner && this.runnerFailover.isEnabled()) {
+			const verdict = await this.runnerFailover.inspectMessage({
+				sessionId,
+				runner,
+				message,
+				origin: origin as RunnerOrigin,
+			});
+			if (verdict === "swallow") return;
+		}
 		await this.agentSessionManager.handleClaudeMessage(sessionId, message);
+		this.releaseSlotsIfWaitingForWakeup(sessionId, message);
+		if (runner && this.runnerFailover.isEnabled()) {
+			await this.runnerFailover.maybeSimulate({
+				sessionId,
+				runner,
+				issueIdentifier:
+					this.agentSessionManager.getSession(sessionId)?.issueContext
+						?.issueIdentifier,
+				message,
+				// Same entry point as real messages.
+				deliver: (m) =>
+					this.handleClaudeMessage(
+						sessionId,
+						m as SDKMessage,
+						_repositoryId,
+						origin,
+					),
+			});
+		}
+	}
+
+	/**
+	 * A turn ended and the runner stays open only for a wakeup or background
+	 * task the session scheduled itself: nothing runs, so it must not hold a
+	 * concurrency slot (the cap would fill with sleeping sessions). The wakeup
+	 * turn is started by the CLI on its own and cannot be gated; it runs
+	 * without a slot. See docs/RUNNER_FAILOVER.md, "Runner caps".
+	 */
+	private releaseSlotsIfWaitingForWakeup(
+		sessionId: string,
+		message: SDKMessage,
+	): void {
+		const result = message as { type?: string; subtype?: string };
+		if (result.type !== "result" || result.subtype !== "success") return;
+		const runner = this.agentSessionManager.getSession(sessionId)?.agentRunner;
+		if (!runner?.getPendingWork) return;
+		const pending = runner.getPendingWork();
+		if (
+			pending.sessionCrons.length === 0 &&
+			pending.backgroundTasks.length === 0
+		) {
+			return;
+		}
+		releaseSlotsWhileIdle(runner);
 	}
 
 	/**
@@ -5975,10 +6904,31 @@ ${taskSection}`;
 		runnerType: RunnerType,
 		config: AgentRunnerConfig,
 	): IAgentRunner {
-		return capRunnerStarts(
+		// The runner's own slot is taken first (outer wrapper), the global one
+		// second: a start that waits for a full Claude cap must not hold a global
+		// slot meanwhile and block runners that have free slots of their own.
+		const origin = this.runnerOrigins.get(config);
+		const startingSessionId = origin?.sessionId;
+		const globallyCapped = capRunnerStarts(
 			this.buildRunnerForType(runnerType, config),
 			this.runnerSlots,
+			// The runner process is really started now: this counts as a start
+			// attempt of the stored entry (not a wait for a slot).
+			startingSessionId
+				? () => this.runnerFailover.countAttempt(startingSessionId)
+				: undefined,
 		);
+		const perRunnerSlots =
+			runnerType === "gemini"
+				? this.geminiRunnerSlots
+				: runnerType === "claude" && !this.isWarmSessionsEnabled()
+					? this.claudeRunnerSlots
+					: undefined;
+		const runner =
+			perRunnerSlots && Number.isFinite(perRunnerSlots.currentLimit)
+				? capRunnerStarts(globallyCapped, perRunnerSlots)
+				: globallyCapped;
+		return origin ? markOriginOnStop(runner, origin) : runner;
 	}
 
 	private buildRunnerForType(
@@ -5992,13 +6942,14 @@ ${taskSection}`;
 				const claudeConfig = this.claudeSessionStore
 					? { ...config, sessionStore: this.claudeSessionStore }
 					: config;
-				return new ClaudeRunner(claudeConfig, this.isWarmSessionsEnabled());
+				const claude = new ClaudeRunner(
+					claudeConfig,
+					this.isWarmSessionsEnabled(),
+				);
+				return claude;
 			}
 			case "gemini":
-				return capRunnerStarts(
-					new GeminiRunner(config),
-					this.geminiRunnerSlots,
-				);
+				return new GeminiRunner(config);
 			case "codex":
 				return new CodexRunner({
 					...config,
@@ -7214,6 +8165,13 @@ ${input.userComment}
 				resolvedSkillContext,
 			);
 
+		// Identifies this runner run to its message callback, so a run replaced
+		// after a usage limit can be silenced.
+		const runnerOrigin: RunnerOrigin = {
+			superseded: false,
+			startedAt: Date.now(),
+			sessionId,
+		};
 		const result = this.runnerConfigBuilder.buildIssueConfig({
 			session,
 			repository,
@@ -7260,7 +8218,12 @@ ${input.userComment}
 				this.config.sandbox?.writablePaths,
 			),
 			onMessage: (message: SDKMessage) => {
-				this.handleClaudeMessage(sessionId, message, repository.id);
+				void this.handleClaudeMessage(
+					sessionId,
+					message,
+					repository.id,
+					runnerOrigin,
+				);
 			},
 			onError: (error: Error) => this.handleClaudeError(error),
 			createAskUserQuestionCallback: (sid, wid) =>
@@ -7268,6 +8231,8 @@ ${input.userComment}
 			requireLinearWorkspaceId,
 		});
 
+		runnerOrigin.runnerType = result.runnerType;
+		this.runnerOrigins.set(result.config, runnerOrigin);
 		if (
 			result.runnerType === "claude" &&
 			sessionPlatform === "linear" &&
@@ -7851,6 +8816,21 @@ ${input.userComment}
 		const log = this.logger.withContext({ sessionId });
 		const existingRunner = session.agentRunner;
 
+		// The session's runner is being replaced after a usage limit: the prompt
+		// goes to the new runner, not to the one that is about to be stopped.
+		if (
+			this.holdPromptDuringHandoff(sessionId, {
+				promptBody,
+				attachmentManifest,
+				additionalAllowedDirectories: additionalAllowedDirs,
+				linearWorkspaceId,
+				commentAuthor,
+				commentTimestamp,
+			})
+		) {
+			return false;
+		}
+
 		// Handle running case - add message to existing stream (if supported)
 		if (
 			existingRunner?.isRunning() &&
@@ -7860,6 +8840,7 @@ ${input.userComment}
 			log.debug(
 				`Adding prompt to existing stream for ${sessionId} (${logContext})`,
 			);
+			recordTurnPrompt(session, promptBody, attachmentManifest);
 
 			// Append attachment manifest to the prompt if we have one
 			let fullPrompt = promptBody;
@@ -7945,8 +8926,39 @@ ${input.userComment}
 		maxTurns?: number,
 		commentAuthor?: string,
 		commentTimestamp?: string,
+		/** afterLimit: re-run a session whose runner just hit a usage limit. */
+		options?: { afterLimit?: boolean; fromWait?: boolean },
 	): Promise<void> {
 		const log = this.logger.withContext({ sessionId });
+		if (!options?.afterLimit && !options?.fromWait) {
+			// A handoff to another runner is under way: hold the prompt for it.
+			if (
+				this.holdPromptDuringHandoff(sessionId, {
+					promptBody,
+					attachmentManifest,
+					additionalAllowedDirectories,
+					linearWorkspaceId,
+					maxTurns,
+					commentAuthor,
+					commentTimestamp,
+				})
+			) {
+				return;
+			}
+			// Work for this session is parked: the prompt waits with it.
+			// Also with the failover off: stored slot-queue entries are not a
+			// limit feature.
+			if (
+				this.runnerFailover.appendFollowUp(sessionId, {
+					promptBody,
+					attachmentManifest,
+					commentAuthor,
+					commentTimestamp,
+				})
+			) {
+				return;
+			}
+		}
 		// Check for existing runner
 		const existingRunner = session.agentRunner;
 
@@ -7964,6 +8976,7 @@ ${input.userComment}
 			// the message if the turn just ended. Fall through to a fresh resume
 			// turn rather than dropping the comment. No-op for Claude.
 			try {
+				recordTurnPrompt(session, promptBody, attachmentManifest);
 				existingRunner.addStreamMessage(fullPrompt);
 				return;
 			} catch (error) {
@@ -7974,155 +8987,289 @@ ${input.userComment}
 			}
 		}
 
-		// Stop existing runner if it's not running
-		if (existingRunner) {
-			existingRunner.stop();
-		}
+		// From here until the runner is attached, a stop for this session cancels
+		// the resume (with the failover on or off) and prompts are held for it.
+		let startRecordOwned = this.beginStartInProgress(sessionId);
+		try {
+			// Stop existing runner if it's not running
+			if (existingRunner) {
+				existingRunner.stop();
+			}
 
-		// Get issueId from issueContext (preferred) or deprecated issueId field
-		const issueIdForResume = session.issueContext?.issueId ?? session.issueId;
-		if (!issueIdForResume) {
-			log.error(`No issue ID found for session ${session.id}`);
-			throw new Error(`No issue ID found for session ${session.id}`);
-		}
+			// Get issueId from issueContext (preferred) or deprecated issueId field
+			const issueIdForResume = session.issueContext?.issueId ?? session.issueId;
+			if (!issueIdForResume) {
+				log.error(`No issue ID found for session ${session.id}`);
+				throw new Error(`No issue ID found for session ${session.id}`);
+			}
 
-		// Fetch full issue details using workspace ID (from webhook context or repo fallback)
-		const resolvedWorkspaceId =
-			linearWorkspaceId ?? requireLinearWorkspaceId(repository);
-		const fullIssue = await this.fetchFullIssueDetails(
-			issueIdForResume,
-			resolvedWorkspaceId,
-		);
-		if (!fullIssue) {
-			log.error(`Failed to fetch full issue details for ${issueIdForResume}`);
-			throw new Error(
-				`Failed to fetch full issue details for ${issueIdForResume}`,
+			// Fetch full issue details using workspace ID (from webhook context or repo fallback)
+			const resolvedWorkspaceId =
+				linearWorkspaceId ?? requireLinearWorkspaceId(repository);
+			const fullIssue = await this.fetchFullIssueDetails(
+				issueIdForResume,
+				resolvedWorkspaceId,
 			);
-		}
+			if (!fullIssue) {
+				log.error(`Failed to fetch full issue details for ${issueIdForResume}`);
+				throw new Error(
+					`Failed to fetch full issue details for ${issueIdForResume}`,
+				);
+			}
 
-		// Fetch issue labels early to determine runner type
-		const labels = await this.fetchIssueLabels(fullIssue);
+			// Fetch issue labels early to determine runner type
+			const labels = await this.fetchIssueLabels(fullIssue);
 
-		// Determine which runner to use based on existing session IDs
-		const hasClaudeSession = !isNewSession && Boolean(session.claudeSessionId);
-		const hasGeminiSession = !isNewSession && Boolean(session.geminiSessionId);
-		const hasCodexSession = !isNewSession && Boolean(session.codexSessionId);
-		const hasCursorSession = !isNewSession && Boolean(session.cursorSessionId);
-		const hasOpenCodeSession =
-			!isNewSession && Boolean(session.opencodeSessionId);
-		const needsNewSession =
-			isNewSession ||
-			(!hasClaudeSession &&
-				!hasGeminiSession &&
-				!hasCodexSession &&
-				!hasCursorSession &&
-				!hasOpenCodeSession);
+			// A stop during the handoff cancels it: no new runner starts.
+			if (this.isHandoffCancelled(sessionId)) {
+				log.info(`Start for ${sessionId} was cancelled; not starting a runner`);
+				return;
+			}
+			if (!options?.afterLimit) {
+				recordTurnPrompt(session, promptBody, attachmentManifest);
+			}
 
-		// Fetch system prompt based on labels
+			const resumePayload = {
+				repositoryId: repository.id,
+				promptBody,
+				attachmentManifest,
+				isNewSession,
+				additionalAllowedDirectories,
+				linearWorkspaceId,
+				maxTurns,
+				commentAuthor,
+				commentTimestamp,
+				afterLimit: options?.afterLimit ?? false,
+				// For the check before a restored start (still delegated?).
+				delegateId: delegateIdOf(fullIssue) ?? null,
+			};
 
-		const systemPromptResult = await this.determineSystemPromptFromLabels(
-			labels,
-			repository,
-		);
-		const systemPrompt = systemPromptResult?.prompt;
-		const promptType = systemPromptResult?.type;
-
-		// Build allowed and disallowed tools lists
-		const allowedTools = this.buildAllowedTools(repository, promptType);
-		const disallowedTools = this.buildDisallowedTools(repository, promptType);
-
-		// Set up attachments directory
-		const workspaceFolderName = basename(session.workspace.path);
-		const attachmentsDir = join(
-			this.cyrusHome,
-			workspaceFolderName,
-			"attachments",
-		);
-		await mkdir(attachmentsDir, { recursive: true });
-
-		const allowedDirectories = [
-			...new Set([
-				attachmentsDir,
-				repository.repositoryPath,
-				...additionalAllowedDirectories,
-				...this.gitService.getGitMetadataDirectoriesForWorkspace(
-					session.workspace,
-				),
-			]),
-		];
-
-		const resumeSessionId = needsNewSession
-			? undefined
-			: session.claudeSessionId
-				? session.claudeSessionId
-				: session.geminiSessionId
-					? session.geminiSessionId
-					: session.codexSessionId
-						? session.codexSessionId
-						: session.cursorSessionId
-							? session.cursorSessionId
-							: session.opencodeSessionId;
-
-		console.log(
-			`[resumeAgentSession] needsNewSession=${needsNewSession}, resumeSessionId=${resumeSessionId ?? "none"}`,
-		);
-
-		// Create runner configuration
-		// buildAgentRunnerConfig determines runner type from labels for new sessions
-		// For existing sessions, we still need labels for model override but ignore runner type
-		const { config: runnerConfig, runnerType } =
-			await this.buildAgentRunnerConfig(
+			// Usage limits: hand a session over to the other runner, or park the
+			// work until a runner is available again.
+			const availabilityPlan = await this.planRunnerAvailability({
 				session,
 				repository,
 				sessionId,
-				systemPrompt,
-				allowedTools,
-				allowedDirectories,
-				disallowedTools,
-				resumeSessionId,
-				labels, // Always pass labels to preserve model override
-				fullIssue.description || undefined, // Description tags can override label selectors
-				maxTurns, // Pass maxTurns if specified
-				resolvedWorkspaceId,
-				this.buildSkillSessionContext(repository, fullIssue, session),
-				"linear",
-				this.toolPermissionResolver.hasPromptScopedToolPolicy(
-					repository,
-					promptType,
-				),
+				labels,
+				description: fullIssue.description || undefined,
+				isNewSession,
+				fromWake: options?.fromWait,
+				interruptedPrompt: options?.afterLimit
+					? session.metadata?.lastTurnPrompt
+					: undefined,
+				waitKind: "resume",
+				waitPayload: resumePayload,
+			});
+			if (availabilityPlan.action === "wait") return;
+			const cancelledHandoff = (): boolean => {
+				if (!this.isHandoffCancelled(sessionId)) return false;
+				if (availabilityPlan.action === "handoff") availabilityPlan.revert?.();
+				log.info(
+					`Handoff for ${sessionId} was cancelled; not starting a runner`,
+				);
+				return true;
+			};
+			if (cancelledHandoff()) {
+				return;
+			}
+			let handoffSection: string | undefined;
+			if (availabilityPlan.action === "handoff") {
+				// The new runner has no access to the earlier conversation: it gets
+				// the same prompt a new session would, plus the handoff section.
+				isNewSession = true;
+				handoffSection = availabilityPlan.section;
+			} else if (options?.afterLimit && !promptBody) {
+				promptBody =
+					"Continue the work you were doing; a temporary usage limit interrupted you.";
+			}
+
+			// Determine which runner to use based on existing session IDs
+			const hasClaudeSession =
+				!isNewSession && Boolean(session.claudeSessionId);
+			const hasGeminiSession =
+				!isNewSession && Boolean(session.geminiSessionId);
+			const hasCodexSession = !isNewSession && Boolean(session.codexSessionId);
+			const hasCursorSession =
+				!isNewSession && Boolean(session.cursorSessionId);
+			const hasOpenCodeSession =
+				!isNewSession && Boolean(session.opencodeSessionId);
+			// A handed-over session resumes only the runner it was handed to.
+			const handoffTo = session.metadata?.runnerHandoff?.to;
+			const handoffRunnerSessionId = handoffTo
+				? handoffTo === "gemini"
+					? session.geminiSessionId
+					: session.claudeSessionId
+				: undefined;
+			const needsNewSession =
+				isNewSession ||
+				(handoffTo
+					? !handoffRunnerSessionId
+					: !hasClaudeSession &&
+						!hasGeminiSession &&
+						!hasCodexSession &&
+						!hasCursorSession &&
+						!hasOpenCodeSession);
+
+			// Fetch system prompt based on labels
+
+			const systemPromptResult = await this.determineSystemPromptFromLabels(
+				labels,
+				repository,
+			);
+			const systemPrompt = systemPromptResult?.prompt;
+			const promptType = systemPromptResult?.type;
+
+			// Build allowed and disallowed tools lists
+			const allowedTools = this.buildAllowedTools(repository, promptType);
+			const disallowedTools = this.buildDisallowedTools(repository, promptType);
+
+			// Set up attachments directory
+			const workspaceFolderName = basename(session.workspace.path);
+			const attachmentsDir = join(
+				this.cyrusHome,
+				workspaceFolderName,
+				"attachments",
+			);
+			await mkdir(attachmentsDir, { recursive: true });
+
+			const allowedDirectories = [
+				...new Set([
+					attachmentsDir,
+					repository.repositoryPath,
+					...additionalAllowedDirectories,
+					...this.gitService.getGitMetadataDirectoriesForWorkspace(
+						session.workspace,
+					),
+				]),
+			];
+
+			const resumeSessionId = needsNewSession
+				? undefined
+				: handoffTo
+					? handoffRunnerSessionId
+					: session.claudeSessionId
+						? session.claudeSessionId
+						: session.geminiSessionId
+							? session.geminiSessionId
+							: session.codexSessionId
+								? session.codexSessionId
+								: session.cursorSessionId
+									? session.cursorSessionId
+									: session.opencodeSessionId;
+
+			console.log(
+				`[resumeAgentSession] needsNewSession=${needsNewSession}, resumeSessionId=${resumeSessionId ?? "none"}`,
 			);
 
-		// Create the appropriate runner based on session state
-		const runner = this.createRunnerForType(runnerType, runnerConfig);
+			// Create runner configuration
+			// buildAgentRunnerConfig determines runner type from labels for new sessions
+			// For existing sessions, we still need labels for model override but ignore runner type
+			const { config: runnerConfig, runnerType } =
+				await this.buildAgentRunnerConfig(
+					session,
+					repository,
+					sessionId,
+					systemPrompt,
+					allowedTools,
+					allowedDirectories,
+					disallowedTools,
+					resumeSessionId,
+					labels, // Always pass labels to preserve model override
+					fullIssue.description || undefined, // Description tags can override label selectors
+					maxTurns, // Pass maxTurns if specified
+					resolvedWorkspaceId,
+					this.buildSkillSessionContext(repository, fullIssue, session),
+					"linear",
+					this.toolPermissionResolver.hasPromptScopedToolPolicy(
+						repository,
+						promptType,
+					),
+				);
 
-		// Store runner
-		agentSessionManager.addAgentRunner(sessionId, runner);
-
-		// Save state
-		await this.savePersistedState();
-
-		// Prepare the full prompt
-		const fullPrompt = await this.buildSessionPrompt(
-			isNewSession,
-			session,
-			fullIssue,
-			repository,
-			promptBody,
-			attachmentManifest,
-			commentAuthor,
-			commentTimestamp,
-		);
-
-		// Start session - use streaming mode if supported for ability to add messages later
-		try {
-			if (runner.supportsStreamingInput && runner.startStreaming) {
-				await runner.startStreaming(fullPrompt);
-			} else {
-				await runner.start(fullPrompt);
+			// The note is posted once the handoff is certain to go ahead (a stop
+			// during these awaits still cancels it).
+			if (availabilityPlan.action === "handoff" && availabilityPlan.note) {
+				if (!cancelledHandoff()) {
+					await this.agentSessionManager.createThoughtActivity(
+						sessionId,
+						availabilityPlan.note,
+					);
+				}
 			}
-		} catch (error) {
-			log.error(`Failed to start streaming session for ${sessionId}:`, error);
-			throw error;
+			// Last checkpoint before the new runner exists; no await until it is
+			// attached, so a stop cannot slip in between.
+			if (cancelledHandoff()) {
+				return;
+			}
+
+			// Create the appropriate runner based on session state
+			const runner = this.createRunnerForType(runnerType, runnerConfig);
+
+			// Store runner
+			agentSessionManager.addAgentRunner(sessionId, runner);
+			this.markHandoffAttached(sessionId);
+
+			// Save state
+			await this.savePersistedState();
+
+			// Prepare the full prompt
+			const basePrompt = await this.buildSessionPrompt(
+				isNewSession,
+				session,
+				fullIssue,
+				repository,
+				promptBody,
+				attachmentManifest,
+				commentAuthor,
+				commentTimestamp,
+			);
+			// Prompts that arrived during the handoff go to the new runner. Taken
+			// without an await before the start so none can fall in between.
+			const heldFollowUps = formatFollowUps(this.takeHeldPrompts(sessionId));
+			const fullPrompt = [basePrompt, handoffSection, heldFollowUps]
+				.filter(Boolean)
+				.join("\n\n");
+			// The runner is attached: later prompts go to it through the normal path.
+			startRecordOwned = this.endOwnedStartRecord(sessionId, startRecordOwned);
+
+			// A session whose start waits for a runner slot is stored, so a restart
+			// does not lose it.
+			const journaled = this.journalIfQueued(
+				runnerType,
+				session,
+				sessionId,
+				"resume",
+				{
+					...resumePayload,
+					// The handoff has been planned already; a restart starts it as such.
+					afterLimit: resumePayload.afterLimit || Boolean(handoffSection),
+				},
+			);
+
+			// A run started after a usage limit or after waiting is not awaited:
+			// start() resolves only when the whole session ends, and neither the
+			// limit handling nor the wake-up may block on that.
+			if (options?.afterLimit || options?.fromWait) {
+				this.startDetached(runner, fullPrompt, sessionId, runnerType, log);
+				return;
+			}
+
+			// Start session - use streaming mode if supported for ability to add messages later
+			try {
+				if (runner.supportsStreamingInput && runner.startStreaming) {
+					await runner.startStreaming(fullPrompt);
+				} else {
+					await runner.start(fullPrompt);
+				}
+			} catch (error) {
+				log.error(`Failed to start streaming session for ${sessionId}:`, error);
+				throw error;
+			} finally {
+				// The start ended or failed: nothing is left to restore.
+				if (journaled) this.settleStart(sessionId);
+			}
+		} finally {
+			startRecordOwned = this.endOwnedStartRecord(sessionId, startRecordOwned);
 		}
 	}
 
@@ -8312,5 +9459,47 @@ ${input.userComment}
 		} catch (error) {
 			this.logger.error("Failed to save OAuth tokens:", error);
 		}
+	}
+}
+
+/** Timeout of the issue read before stored work starts (one hanging call must not block the wake). */
+const VALIDATION_FETCH_TIMEOUT_MS = 30_000;
+
+class IssueGoneError extends Error {}
+
+/** True for an answer that says the issue does not exist (not for outages, timeouts, 5xx). */
+function isIssueGone(error: unknown): boolean {
+	const e = error as {
+		status?: number;
+		type?: string;
+		message?: string;
+		errors?: Array<{ message?: string; extensions?: { code?: string } }>;
+	};
+	if (e?.status === 404) return true;
+	if (e?.type === "InvalidInput" && /not found/i.test(e.message ?? "")) {
+		return true;
+	}
+	return (e?.errors ?? []).some(
+		(x) =>
+			/entity not found|issue not found/i.test(x.message ?? "") ||
+			x.extensions?.code === "ENTITY_NOT_FOUND",
+	);
+}
+
+async function withTimeout<T>(
+	run: () => Promise<T>,
+	ms: number,
+	message: string,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			run(),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(message)), ms);
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
 	}
 }

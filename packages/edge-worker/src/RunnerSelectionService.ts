@@ -1,7 +1,16 @@
 import type { EdgeWorkerConfig, RunnerType } from "cyrus-core";
 
+/** Answers whether Claude is currently under a usage limit. */
+export interface ClaudeAvailabilityProvider {
+	isClaudeUnavailable(): boolean;
+}
+
+/** Values of CYRUS_RUNNER_FAILOVER that switch the failover feature off. */
+const FAILOVER_OFF_VALUES = new Set(["0", "false", "off", "no", "disabled"]);
+
 export class RunnerSelectionService {
 	private config: EdgeWorkerConfig;
+	private availability?: ClaudeAvailabilityProvider;
 
 	constructor(config: EdgeWorkerConfig) {
 		this.config = config;
@@ -12,6 +21,50 @@ export class RunnerSelectionService {
 	 */
 	setConfig(config: EdgeWorkerConfig): void {
 		this.config = config;
+	}
+
+	/** Wire in the Claude usage-limit state (failover to Gemini). */
+	setAvailabilityProvider(provider: ClaudeAvailabilityProvider | undefined) {
+		this.availability = provider;
+	}
+
+	/** True when a Gemini runner is configured (same test getDefaultRunner uses). */
+	public isGeminiConfigured(): boolean {
+		return Boolean(
+			process.env.GEMINI_API_KEY ||
+				process.env.CYRUS_GEMINI_PATH === "agy" ||
+				process.env.CYRUS_GEMINI_USE_AGY === "true" ||
+				process.env.CYRUS_GEMINI_USE_AGY === "1",
+		);
+	}
+
+	/**
+	 * Claude -> Gemini failover is on by default when the default runner is
+	 * Claude and Gemini is configured. `CYRUS_RUNNER_FAILOVER=off` disables it.
+	 */
+	public isFailoverEnabled(): boolean {
+		const flag = process.env.CYRUS_RUNNER_FAILOVER?.trim().toLowerCase();
+		if (flag && FAILOVER_OFF_VALUES.has(flag)) return false;
+		return this.getDefaultRunner() === "claude" && this.isGeminiConfigured();
+	}
+
+	/** Failover is enabled and Claude is under a usage limit right now. */
+	public isClaudeFailoverActive(): boolean {
+		return (
+			this.isFailoverEnabled() &&
+			this.availability?.isClaudeUnavailable() === true
+		);
+	}
+
+	/**
+	 * Runner for a brand-new chat session (Slack / Zulip): the default runner,
+	 * except that a default of Claude becomes Gemini while Claude is limited.
+	 */
+	public getRunnerForNewChatSession(): RunnerType {
+		const runner = this.getDefaultRunner();
+		return runner === "claude" && this.isClaudeFailoverActive()
+			? "gemini"
+			: runner;
 	}
 
 	/**
@@ -159,6 +212,11 @@ export class RunnerSelectionService {
 		runnerType: RunnerType;
 		modelOverride?: string;
 		fallbackModelOverride?: string;
+		/**
+		 * True when the runner came from an explicit choice (description tag,
+		 * agent/model/provider-model label), not from a default.
+		 */
+		explicit: boolean;
 	} {
 		const normalizedLabels = (labels || []).map((label) => label.toLowerCase());
 		const normalizedDescription = issueDescription || "";
@@ -389,18 +447,32 @@ export class RunnerSelectionService {
 			providerModelFromLabels?.model || resolveModelFromLabel(normalizedLabels);
 		const explicitModel = modelFromDescription || modelFromLabels;
 
-		const runnerType: RunnerType =
+		const explicitRunner =
 			resolvedAgentFromDescription ||
 			providerModelFromLabels?.runnerType ||
 			resolvedAgentFromLabels ||
-			inferRunnerFromModel(explicitModel) ||
-			repositoryDefaultRunner ||
-			this.getDefaultRunner();
+			inferRunnerFromModel(explicitModel);
+		const explicit = explicitRunner !== undefined;
+
+		let runnerType: RunnerType =
+			explicitRunner || repositoryDefaultRunner || this.getDefaultRunner();
+
+		// Claude is under a usage limit: a default (not explicit) choice of
+		// Claude goes to Gemini. An explicit Claude choice is left alone; the
+		// caller makes it wait for the reset.
+		let failedOver = false;
+		if (!explicit && runnerType === "claude" && this.isClaudeFailoverActive()) {
+			runnerType = "gemini";
+			failedOver = true;
+		}
 
 		// If an explicit agent conflicts with model's implied runner, keep the agent and reset model.
 		const modelRunner = inferRunnerFromModel(explicitModel);
 		let modelOverride = explicitModel;
-		if (modelOverride && modelRunner && modelRunner !== runnerType) {
+		if (
+			failedOver ||
+			(modelOverride && modelRunner && modelRunner !== runnerType)
+		) {
 			modelOverride = undefined;
 		}
 
@@ -420,6 +492,7 @@ export class RunnerSelectionService {
 			runnerType,
 			modelOverride: resolvedModelOverride,
 			fallbackModelOverride,
+			explicit,
 		};
 	}
 }
