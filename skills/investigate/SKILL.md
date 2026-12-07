@@ -19,5 +19,5 @@ Research the codebase and provide a clear, direct answer to the question.
 - Present in Linear-compatible markdown
 - Use `+++Section Name\n...\n+++` for collapsible sections with detailed information
 - Include code references with file paths and line numbers
-- For @mentions, use the Linear profile URL format from `<assignee>` context (e.g. `https://linear.app/<workspace>/profiles/<username>`)
+- Do not mention or link people (assignee, creator, commenters) in Linear comments, summaries, or answers; write names as plain text. A mention is allowed only when the user explicitly asks to notify a named person.
 - Be complete but concise — answer the question directly without unnecessary preamble

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Cyrus's default prompts no longer notify or assign people: pull/merge request bodies have no assignee line, Linear summaries and answers write names as plain text instead of mentions, orchestrator sub-issues are delegated to Cyrus with no assignee, and the PR/MR interaction tip is only added when a bot username is configured. ([EM-4375](https://linear.app/electricmaybe/issue/EM-4375))
+
 ## [0.2.86] - 2026-11-25
 
 ### Added
