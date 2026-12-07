@@ -92,6 +92,22 @@ describe("WorkerService", () => {
 		// completeness assertion below forces this fixture to grow whenever a
 		// field is added to the schema, and the per-key equality loop then
 		// catches CYPACK-1478-style silent drops in startEdgeWorker.
+		// Clear env-var overrides that take precedence over file config, so
+		// host environment values cannot mask a dropped field.
+		for (const name of [
+			"CYRUS_CLAUDE_DEFAULT_MODEL",
+			"CYRUS_CLAUDE_DEFAULT_FALLBACK_MODEL",
+			"CYRUS_DEFAULT_MODEL",
+			"CYRUS_DEFAULT_FALLBACK_MODEL",
+			"CYRUS_GEMINI_DEFAULT_MODEL",
+			"CYRUS_CODEX_DEFAULT_MODEL",
+			"CYRUS_OPENCODE_DEFAULT_MODEL",
+			"CYRUS_OPENCODE_DEFAULT_FALLBACK_MODEL",
+			"CYRUS_INFER_OPENCODE_RUNNER_FROM_PROVIDER_MODEL",
+			"CYRUS_DEFAULT_RUNNER",
+		]) {
+			vi.stubEnv(name, undefined);
+		}
 		const fullEdgeConfig = EdgeConfigSchema.parse({
 			repositories: [{ ...repository, workspaceBaseDir: "/tmp/workspaces" }],
 			linearWorkspaces: { "ws-1": { linearToken: "lin_token" } },
@@ -110,6 +126,7 @@ describe("WorkerService", () => {
 			inferOpenCodeRunnerFromProviderModel: true,
 			opencode: { config: { theme: "dark" } },
 			defaultRunner: "claude",
+			defaultProvider: "codex",
 			defaultModel: "legacy-model",
 			defaultFallbackModel: "legacy-fallback",
 			global_setup_script: "~/setup.sh",

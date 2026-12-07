@@ -20,7 +20,7 @@ Cover the following:
 - Use clear, professional language suitable for Linear
 - Use markdown formatting for readability
 - **Collapsible sections**: Wrap "Changes Made" and "Files Modified" in `+++Section Name\n...\n+++`
-- **@mentions**: Use the Linear profile URL format from `<assignee>` context (e.g. `https://linear.app/<workspace>/profiles/<username>`)
+- **No people mentions**: Do not mention or link people (assignee, creator, commenters) in Linear comments, summaries, or answers; write names as plain text. A mention is allowed only when the user explicitly asks to notify a named person.
 
 ## Example
 

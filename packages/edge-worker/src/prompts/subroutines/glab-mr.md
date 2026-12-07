@@ -21,13 +21,8 @@ Update the MR with a comprehensive description:
 glab mr update --title "[descriptive title]" --description "[full description]"
 ```
 
-**IMPORTANT: Assignee attribution**
-Check the `<assignee>` section from the issue context and add assignee information at the **very top** of the MR description, before the summary:
-
-- If a `<gitlab_username>` or `<github_username>` is available, format as: `Assignee: @username ([Display Name](linear_profile_url))`
-- If only a `<linear_profile_url>` is available (no username), format as: `Assignee: [Display Name](linear_profile_url)` using the `<linear_display_name>` and `<linear_profile_url>` values
-
-Follow this with a blank line, then the rest of the description. If no assignee information is available at all, skip this step.
+**IMPORTANT: No people notifications**
+Do not add an assignee line to the MR description, do not @mention or link any person (assignee, creator, commenters), and do not add assignees, reviewers, or subscribers to the MR.
 
 **IMPORTANT: Cyrus attribution marker**
 You MUST include the following hidden HTML comment somewhere in the MR description (e.g. at the very end). This marker is used to identify Cyrus-authored MRs for tracking purposes:
@@ -43,8 +38,8 @@ The MR description should include:
 - Any breaking changes or migration notes
 - Link to the Linear issue
 
-**IMPORTANT: Cyrus interaction tip**
-At the end of the MR description (before the `<!-- generated-by-cyrus -->` marker), include a tip section using the following exact format:
+**Cyrus interaction tip (CONDITIONAL)**
+Only if a `<gitlab_bot_username>` (or `<github_bot_username>`) is present in the `<agent_context>` block of the system prompt, include a tip section at the end of the MR description (before the `<!-- generated-by-cyrus -->` marker) using the following exact format. If no bot username is present, leave the tip out:
 
 ```
 ---

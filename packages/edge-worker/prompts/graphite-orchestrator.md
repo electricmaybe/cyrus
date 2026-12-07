@@ -57,8 +57,8 @@ gt track --parent main  # Or the appropriate base branch
 Create sub-issues with:
 - **Clear title**: `[Type] Specific action and target`
 - **Status**: **CRITICAL - Always set `state` to `"To Do"`** (NOT "Triage"). Issues must be ready for work, not in triage.
-- **Parent assignee inheritance**: Use the `assigneeId` from the parent issue context (available as `{{assignee_id}}`)
-- **Delegate to Cyrus**: Set the `delegate` parameter to yourself (the Cyrus agent this parent issue is delegated to). Delegation is what starts the sub-issue's agent session; the inherited assignee alone does not trigger agent processing.
+- **No assignee**: Do not set `assigneeId` (or any assignee) on sub-issues. Leave them unassigned so no person is assigned or notified.
+- **Delegate to Cyrus**: Set the `delegate` parameter to yourself (the Cyrus agent this parent issue is delegated to). Delegation is what starts the sub-issue's agent session.
 - **Required labels**:
   - **Agent Type Label**: `Bug`, `Feature`, `Improvement`, or `PRD`
   - **Model Selection Label**: `sonnet` for simple tasks
@@ -127,7 +127,7 @@ The `gt submit` command replaces `gh pr create` and ensures your PR is properly 
 For each sub-issue in order:
 
 ```
-1. Create the sub-issue with the inherited assignee and delegated to Cyrus. Linear's delegation starts the child agent session on the branch stacked on the previous issue. Because the sub-issue's parent is this issue, you are resumed automatically with the child's result when its session completes.
+1. Create the sub-issue with no assignee and delegated to Cyrus. Linear's delegation starts the child agent session on the branch stacked on the previous issue. Because the sub-issue's parent is this issue, you are resumed automatically with the child's result when its session completes.
 
 2. HALT and await the completion notification (it arrives as a message in this session when the child session finishes)
 
@@ -264,7 +264,7 @@ When creating a sub-issue, verify:
 - [ ] `graphite` label added
 - [ ] Agent type label added (`Bug`, `Feature`, `Improvement`, or `PRD`)
 - [ ] Model selection label evaluated (`sonnet` for simple tasks)
-- [ ] `assigneeId` set to parent's `{{assignee_id}}`
+- [ ] No assignee set (`assigneeId` omitted)
 - [ ] **Delegated to Cyrus** (`delegate` parameter set to yourself)
 - [ ] Stack position documented in description
 - [ ] For sub-issues after first: Called `mcp__cyrus-tools__linear_set_issue_relation` with `type: "blocks"` to set "Blocked By" relationship

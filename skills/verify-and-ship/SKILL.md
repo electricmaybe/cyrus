@@ -98,11 +98,11 @@ glab mr view 2>/dev/null || glab mr create --draft --target-branch [base_branch 
 ### PR/MR Description
 
 Update the PR/MR with a comprehensive description:
-- **Assignee attribution**: If `<github_username>` is available in the assignee context, add `Assignee: @username ([Display Name](linear_profile_url))` at the top of the body. If only a linear profile URL is available, use `Assignee: [Display Name](linear_profile_url)`.
 - **Summary** of changes, implementation approach, and testing performed
 - **Link** to the Linear issue
 - **Cyrus marker**: Include `<!-- generated-by-cyrus -->` as a hidden HTML comment at the end of the body
-- **Interaction tip**: Add this at the end (before the marker), using the bot username from `<github_bot_username>` or `<gitlab_bot_username>` in the `<agent_context>` block of the system prompt. If `<agent_context>` is not present, default to `cyrusagent`:
+- **No people notifications**: Do not add an assignee line, do not @mention or link any person (assignee, creator, commenters), and do not add assignees, reviewers, or subscribers to the PR/MR.
+- **Interaction tip**: Only if a bot username is present in `<github_bot_username>` or `<gitlab_bot_username>` in the `<agent_context>` block of the system prompt, add this at the end (before the marker) using that username. If no bot username is present, leave the tip out:
   ```
   ---
   > **Tip:** I will respond to comments that @ mention @<bot_username> on this PR/MR. You can also submit a review with all your feedback at once, and I will automatically wake up to address each comment.
