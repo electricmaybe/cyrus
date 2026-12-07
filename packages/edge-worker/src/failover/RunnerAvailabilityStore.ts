@@ -39,17 +39,33 @@ export interface WaitingWork {
 	/** True for a session queued for a runner slot (not stopped by a limit). */
 	slotQueued?: boolean;
 	createdAt: string;
+	/** Times this entry was started without reaching its first message. */
+	attempts?: number;
 	payload: Record<string, unknown>;
 }
+
+/** Entries older than this are dropped on load / before they start. */
+export const MAX_WAITING_AGE_MS = 8 * 24 * 60 * 60 * 1000;
+/** An entry started this many times without a first message is dropped. */
+export const MAX_START_ATTEMPTS = 3;
 
 export interface AvailabilityState {
 	version: 1;
 	unavailable: Partial<Record<LimitRunner, RunnerUnavailability>>;
 	waiting: WaitingWork[];
 	/** Consecutive limits of a runner whose reset time could not be read. */
-	backoff?: Partial<Record<LimitRunner, { failures: number }>>;
+	backoff?: Partial<Record<LimitRunner, BackoffState>>;
 	/** Sessions that already got the note for their current wait. */
 	notedSessions?: string[];
+}
+
+/** Gemini backoff of one limit episode. */
+export interface BackoffState {
+	failures: number;
+	/** Epoch ms the current mark was set (a run that started earlier belongs to the same episode). */
+	markedAt?: number;
+	/** Epoch ms the current mark expires. */
+	until?: number;
 }
 
 /** Retry delays when a limit carries no reset time (minutes), then the last repeats. */
@@ -92,7 +108,9 @@ export class RunnerAvailabilityStore {
 	 * drop parked work, and the next write restores it.
 	 */
 	private waiting: WaitingWork[] = [];
-	private backoff: Partial<Record<LimitRunner, { failures: number }>> = {};
+	private backoff: Partial<Record<LimitRunner, BackoffState>> = {};
+	/** True while the last write failed (the failure is logged once per state). */
+	private writeFailing = false;
 	private notedSessions = new Set<string>();
 	private waitingLoaded = false;
 	/**
@@ -180,6 +198,14 @@ export class RunnerAvailabilityStore {
 			this.lastBrokenStamp = null;
 			return state;
 		} catch (error) {
+			if (!this.waitingLoaded) {
+				// Unreadable at boot: nothing was loaded, so nothing is in memory
+				// either. Keep the file for the operator and start clean.
+				this.waitingLoaded = true;
+				this.moveAside(error);
+				this.cache = null;
+				return EMPTY();
+			}
 			if (this.lastBrokenStamp !== stamp) {
 				this.lastBrokenStamp = stamp;
 				this.logger.warn(
@@ -193,9 +219,80 @@ export class RunnerAvailabilityStore {
 		}
 	}
 
+	/** Rename an unreadable state file so the next write cannot overwrite it. */
+	private moveAside(error: unknown): void {
+		const target = `${this.filePath}.broken-${new Date(this.now())
+			.toISOString()
+			.replace(/[:.]/g, "-")}`;
+		const reason = error instanceof Error ? error.message : String(error);
+		try {
+			renameSync(this.filePath, target);
+			this.logger.error(
+				`Runner availability file ${this.filePath} is unreadable (${reason}); moved it to ${target} and starting with empty state. Parked or queued work stored in it is NOT restored.`,
+			);
+		} catch (renameError) {
+			this.logger.error(
+				`Runner availability file ${this.filePath} is unreadable (${reason}) and could not be moved aside (${renameError instanceof Error ? renameError.message : String(renameError)}); starting with empty state.`,
+			);
+		}
+	}
+
+	/** Why an entry does not validate, or null when it does. */
+	private invalidReason(w: unknown): string | null {
+		if (!w || typeof w !== "object") return "not an object";
+		const e = w as Partial<WaitingWork>;
+		if (typeof e.sessionId !== "string" || !e.sessionId) {
+			return "missing sessionId";
+		}
+		if (e.id !== `session:${e.sessionId}`) return "unknown id form";
+		if (e.kind !== "start" && e.kind !== "resume") return "unknown kind";
+		if (
+			typeof e.createdAt !== "string" ||
+			!Number.isFinite(Date.parse(e.createdAt))
+		) {
+			return "missing createdAt";
+		}
+		if (
+			!e.payload ||
+			typeof e.payload !== "object" ||
+			Array.isArray(e.payload)
+		) {
+			return "missing payload";
+		}
+		const payload = e.payload as Record<string, unknown>;
+		if (e.kind === "start") {
+			if (!payload.agentSession || typeof payload.agentSession !== "object") {
+				return "start without agentSession";
+			}
+			if (
+				!Array.isArray(payload.repositoryIds) ||
+				payload.repositoryIds.length === 0
+			) {
+				return "start without repositoryIds";
+			}
+		}
+		if (
+			e.requiredRunner !== undefined &&
+			e.requiredRunner !== "claude" &&
+			e.requiredRunner !== "gemini"
+		) {
+			return "unknown requiredRunner";
+		}
+		if (
+			e.attempts !== undefined &&
+			(typeof e.attempts !== "number" || !(e.attempts >= 0))
+		) {
+			return "invalid attempts";
+		}
+		return null;
+	}
+
 	private normalize(raw: unknown): AvailabilityState {
 		if (!raw || typeof raw !== "object") throw new Error("not an object");
 		const obj = raw as Record<string, unknown>;
+		if (obj.version !== 1) {
+			throw new Error(`unsupported version ${String(obj.version)}`);
+		}
 		const state = EMPTY();
 		const unavailable = obj.unavailable;
 		if (unavailable && typeof unavailable === "object") {
@@ -214,11 +311,15 @@ export class RunnerAvailabilityStore {
 		if (obj.backoff && typeof obj.backoff === "object") {
 			state.backoff = {};
 			for (const runner of ["claude", "gemini"] as const) {
-				const b = (obj.backoff as Record<string, { failures?: unknown }>)[
+				const b = (obj.backoff as Record<string, Partial<BackoffState>>)[
 					runner
 				];
 				if (b && typeof b.failures === "number" && b.failures > 0) {
-					state.backoff[runner] = { failures: Math.floor(b.failures) };
+					state.backoff[runner] = {
+						failures: Math.floor(b.failures),
+						markedAt: typeof b.markedAt === "number" ? b.markedAt : undefined,
+						until: typeof b.until === "number" ? b.until : undefined,
+					};
 				}
 			}
 		}
@@ -229,16 +330,22 @@ export class RunnerAvailabilityStore {
 		}
 		if (Array.isArray(obj.waiting)) {
 			for (const w of obj.waiting) {
-				if (
-					w &&
-					typeof w === "object" &&
-					typeof (w as WaitingWork).id === "string" &&
-					typeof (w as WaitingWork).sessionId === "string" &&
-					((w as WaitingWork).kind === "start" ||
-						(w as WaitingWork).kind === "resume")
-				) {
-					state.waiting.push(w as WaitingWork);
+				const reason = this.invalidReason(w);
+				if (reason) {
+					this.logger.warn(
+						`Dropping stored waiting entry (${reason}): ${JSON.stringify(w)?.slice(0, 200)}`,
+					);
+					continue;
 				}
+				const entry = w as WaitingWork;
+				const age = this.now() - Date.parse(entry.createdAt);
+				if (age > MAX_WAITING_AGE_MS) {
+					this.logger.warn(
+						`Dropping stored waiting entry ${entry.id}: older than 8 days (created ${entry.createdAt})`,
+					);
+					continue;
+				}
+				state.waiting.push(entry);
 			}
 		}
 		return state;
@@ -260,11 +367,21 @@ export class RunnerAvailabilityStore {
 			} catch {
 				// best effort
 			}
-			this.logger.error(
-				`Could not write runner availability file ${this.filePath}; continuing from memory:`,
-				error,
-			);
+			// Once per failure state: reads retry the write and must not spam.
+			if (!this.writeFailing) {
+				this.writeFailing = true;
+				this.logger.error(
+					`Could not write runner availability file ${this.filePath}; continuing from memory:`,
+					error,
+				);
+			}
 			return false;
+		}
+		if (this.writeFailing) {
+			this.writeFailing = false;
+			this.logger.info(
+				`Runner availability file ${this.filePath} is writable again`,
+			);
 		}
 		const stamp = this.stamp();
 		this.cache = stamp ? { stamp, state } : null;
@@ -343,6 +460,37 @@ export class RunnerAvailabilityStore {
 		this.flush(this.read().unavailable);
 	}
 
+	/** The stored entry with this id, read fresh. */
+	getWaiting(id: string): WaitingWork | undefined {
+		this.readFile();
+		return this.waiting.find((w) => w.id === id);
+	}
+
+	/** Count a start attempt of an entry (persisted before the start). Returns the new count. */
+	beginAttempt(id: string): number {
+		this.readFile();
+		const entry = this.waiting.find((w) => w.id === id);
+		if (!entry) return 0;
+		const attempts = (entry.attempts ?? 0) + 1;
+		this.waiting = this.waiting.map((w) =>
+			w.id === id ? { ...w, attempts } : w,
+		);
+		this.flush(this.read().unavailable);
+		return attempts;
+	}
+
+	/** Take a start attempt back (the start failed with an error and is retried). */
+	undoAttempt(id: string): void {
+		this.readFile();
+		const entry = this.waiting.find((w) => w.id === id);
+		if (!entry?.attempts) return;
+		const attempts = entry.attempts - 1;
+		this.waiting = this.waiting.map((w) =>
+			w.id === id ? { ...w, attempts } : w,
+		);
+		this.flush(this.read().unavailable);
+	}
+
 	/** Remove waiting work matching the predicate; returns what was removed. */
 	removeWaiting(predicate: (work: WaitingWork) => boolean): WaitingWork[] {
 		this.readFile();
@@ -355,16 +503,36 @@ export class RunnerAvailabilityStore {
 
 	/**
 	 * Delay for the next retry of a runner whose limit carried no reset time:
-	 * 5, 10, 20, 40, then 60 minutes at most. Counts one more failure.
+	 * 5, 10, 20, 40, then 60 minutes at most.
+	 *
+	 * The backoff steps by episode, not by session: several sessions failing at
+	 * the same moment are one quota event. A limit reported by a run that
+	 * started before the current mark (`runStartedAt`) belongs to that episode
+	 * and does not step; it gets the time left on the mark. Only a run that
+	 * started after the last mark was set steps it.
 	 */
-	nextBackoffMs(runner: LimitRunner): number {
+	nextBackoffMs(runner: LimitRunner, runStartedAt?: number): number {
 		this.readFile();
-		const failures = this.backoff[runner]?.failures ?? 0;
+		const now = this.now();
+		const current = this.backoff[runner];
+		const failures = current?.failures ?? 0;
+		if (
+			current?.markedAt !== undefined &&
+			current.until !== undefined &&
+			runStartedAt !== undefined &&
+			runStartedAt < current.markedAt
+		) {
+			return Math.max(current.until - now, MIN_UNAVAILABLE_MS);
+		}
 		const minutes =
 			BACKOFF_MINUTES[Math.min(failures, BACKOFF_MINUTES.length - 1)] ?? 60;
-		this.backoff = { ...this.backoff, [runner]: { failures: failures + 1 } };
+		const ms = minutes * 60_000;
+		this.backoff = {
+			...this.backoff,
+			[runner]: { failures: failures + 1, markedAt: now, until: now + ms },
+		};
 		this.flush(this.read().unavailable);
-		return minutes * 60_000;
+		return ms;
 	}
 
 	/** A run of `runner` ended without a limit: the next one starts at 5 minutes. */

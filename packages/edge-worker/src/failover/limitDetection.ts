@@ -151,7 +151,10 @@ export function parseResetTimeFromText(text: string, now: Date): Date | null {
 	const g = m.groups;
 
 	const tzRaw = (g.tz1 ?? g.tz2 ?? "UTC").trim();
-	const tz = isValidTimeZone(tzRaw) ? tzRaw : "UTC";
+	// A zone name that cannot be resolved must not silently become UTC: the
+	// time is unreadable and the caller falls back to its default.
+	if (!isValidTimeZone(tzRaw)) return null;
+	const tz = tzRaw;
 
 	const to24 = (h: string, ap?: string): number => {
 		let hour = Number(h) % 12;
@@ -268,13 +271,16 @@ function resolveReset(
 	text: string,
 	now: Date,
 ): { resetAt: Date; resetSource: ResetSource } {
-	if (
+	// A structured reset that already passed is stale (an old window): a time
+	// that can be read from the text wins over it.
+	const structuredUsable =
 		typeof structuredEpochSeconds === "number" &&
 		Number.isFinite(structuredEpochSeconds) &&
-		structuredEpochSeconds > 0
-	) {
+		structuredEpochSeconds > 0 &&
+		structuredEpochSeconds * 1000 > now.getTime();
+	if (structuredUsable) {
 		return {
-			resetAt: new Date(structuredEpochSeconds * 1000),
+			resetAt: new Date((structuredEpochSeconds as number) * 1000),
 			resetSource: "structured",
 		};
 	}

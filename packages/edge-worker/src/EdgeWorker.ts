@@ -181,6 +181,7 @@ import {
 import {
 	type FailoverHost,
 	formatUtcClock,
+	markOriginOnStop,
 	promptOf,
 	RunnerFailover,
 	type RunnerOrigin,
@@ -203,7 +204,11 @@ import {
 	RepositoryRouter,
 	type RepositoryRouterDeps,
 } from "./RepositoryRouter.js";
-import { capRunnerStarts, SessionSemaphore } from "./RunnerConcurrency.js";
+import {
+	capRunnerStarts,
+	parseRunnerConcurrency,
+	SessionSemaphore,
+} from "./RunnerConcurrency.js";
 import {
 	RunnerConfigBuilder,
 	resolveIssueMcpConfigPath,
@@ -245,6 +250,12 @@ type CyrusToolsMcpContext = {
  *   processes results through to Linear Agent Activity Sessions
  */
 /** Render prompts that arrived while work was parked, for the new run. */
+/** Delegate (agent) of a Linear issue; the core Issue type does not name it. */
+function delegateIdOf(issue: unknown): string | undefined {
+	const id = (issue as { delegateId?: unknown } | null)?.delegateId;
+	return typeof id === "string" ? id : undefined;
+}
+
 function formatFollowUps(prompts: WaitingPrompt[]): string {
 	const parts = prompts
 		.filter((p) => p.promptBody || p.attachmentManifest)
@@ -340,13 +351,24 @@ export class EdgeWorker extends EventEmitter {
 	 */
 	private readonly handoffs = new Map<
 		string,
-		{ cancelled: boolean; attached: boolean; held: HeldPrompt[] }
+		{
+			cancelled: boolean;
+			attached: boolean;
+			held: HeldPrompt[];
+			/** Held for a start in progress (not a handoff to another runner). */
+			forStart?: boolean;
+		}
+	>();
+	/** Origin of the run a config was built for (to mark runs Cyrus stops itself). */
+	private readonly runnerOrigins = new WeakMap<
+		AgentRunnerConfig,
+		RunnerOrigin
 	>();
 	/** Global cap on concurrently executing runner sessions (see maxConcurrentSessions). */
 	private runnerSlots: SessionSemaphore;
 	/** Per-runner cap for Gemini/Antigravity (maxConcurrency: 1 for rolling quota protection). */
 	private geminiRunnerSlots: SessionSemaphore;
-	/** Cap on parallel Claude sessions (CYRUS_CLAUDE_MAX_CONCURRENCY; unset = none). */
+	/** Cap on parallel Claude sessions (CYRUS_CLAUDE_MAX_CONCURRENCY; default 5, 0/unlimited = none). */
 	private claudeRunnerSlots: SessionSemaphore;
 	private toolPermissionResolver: ToolPermissionResolver;
 	private mcpConfigService: McpConfigService;
@@ -709,35 +731,23 @@ export class EdgeWorker extends EventEmitter {
 				cyrusHome: this.cyrusHome,
 				isEnabled: () => this.runnerSelectionService.isFailoverEnabled(),
 				host: this.createFailoverHost(),
+				// Stored work starts only when start() has finished its setup.
+				deferWake: true,
+				restoreEnabled: () =>
+					process.env.CYRUS_RUNNER_QUEUE_RESTORE?.trim().toLowerCase() !==
+					"off",
 			});
 		}
 		this.runnerSlots = new SessionSemaphore(
 			this.config.maxConcurrentSessions ?? Number.POSITIVE_INFINITY,
 			(message) => this.logger.info(message),
 		);
-		const geminiConcurrencyRaw = process.env.CYRUS_GEMINI_MAX_CONCURRENCY;
-		const geminiConcurrencyParsed = geminiConcurrencyRaw
-			? Number.parseInt(geminiConcurrencyRaw, 10)
-			: 5;
-		const geminiConcurrency =
-			geminiConcurrencyRaw === "0" || geminiConcurrencyRaw === "unlimited"
-				? Number.POSITIVE_INFINITY
-				: Number.isFinite(geminiConcurrencyParsed) &&
-						geminiConcurrencyParsed >= 1
-					? geminiConcurrencyParsed
-					: 5;
 		this.geminiRunnerSlots = new SessionSemaphore(
-			geminiConcurrency,
+			parseRunnerConcurrency(process.env.CYRUS_GEMINI_MAX_CONCURRENCY),
 			(message) => this.logger.info(`[Gemini] ${message}`),
 		);
-		const claudeConcurrencyParsed = Number.parseInt(
-			process.env.CYRUS_CLAUDE_MAX_CONCURRENCY ?? "",
-			10,
-		);
 		this.claudeRunnerSlots = new SessionSemaphore(
-			Number.isFinite(claudeConcurrencyParsed) && claudeConcurrencyParsed >= 1
-				? claudeConcurrencyParsed
-				: Number.POSITIVE_INFINITY,
+			parseRunnerConcurrency(process.env.CYRUS_CLAUDE_MAX_CONCURRENCY),
 			(message) => this.logger.info(`[Claude] ${message}`),
 		);
 		this.toolPermissionResolver = new ToolPermissionResolver(
@@ -828,10 +838,6 @@ export class EdgeWorker extends EventEmitter {
 		// Load persisted state for each repository
 		await this.loadPersistedState();
 
-		// Re-arm work that was waiting for a runner before the restart; work
-		// whose time has passed starts right away.
-		this.runnerFailover.arm();
-
 		// Pre-warm the 30 most recent Claude sessions in the background
 		// so their first query after restart has near-zero cold-start latency.
 		// Disabled by default; opt in with CYRUS_ENABLE_WARM_SESSIONS=1.
@@ -897,6 +903,11 @@ export class EdgeWorker extends EventEmitter {
 		// Start shared application server (this also starts Cloudflare tunnel if CLOUDFLARE_TOKEN is set)
 		await this.sharedApplicationServer.start();
 		this.deviceHeartbeat.start();
+
+		// Everything the runners need is up (egress proxy, sandbox settings,
+		// shared server): only now start work that was stored before the restart
+		// (limit-parked and slot-queued sessions), in stored order, once.
+		this.runnerFailover.arm();
 	}
 
 	/**
@@ -4834,14 +4845,18 @@ ${taskSection}`;
 				workspace.resolvedBaseBranches?.[repo.id]?.branch ?? repo.baseBranch,
 		}));
 
-		agentSessionManager.createCyrusAgentSession(
-			sessionId,
-			issue.id,
-			issueMinimal,
-			workspace,
-			"linear",
-			repositoryContexts,
-		);
+		// A restored start must not replace a session that already exists (its
+		// entries and runner session ids stay).
+		if (!(skipRoutingActivity && agentSessionManager.getSession(sessionId))) {
+			agentSessionManager.createCyrusAgentSession(
+				sessionId,
+				issue.id,
+				issueMinimal,
+				workspace,
+				"linear",
+				repositoryContexts,
+			);
+		}
 
 		// Register session-to-repo mapping and activity sink (use primary repo)
 		this.sessionRepositories.set(sessionId, primaryRepo.id);
@@ -5221,6 +5236,8 @@ ${taskSection}`;
 				? [...baseBranchOverrides.entries()]
 				: [],
 			routingMethod: routingMethod ?? null,
+			// For the check before a restored start (still delegated?).
+			delegateId: delegateIdOf(fullIssue) ?? null,
 		};
 		const availabilityPlan = await this.planRunnerAvailability({
 			session,
@@ -5337,10 +5354,17 @@ ${taskSection}`;
 				`Label-based runner selection for new session: ${runnerType} (session ${sessionId})`,
 			);
 
+			// A stop while stored work starts cancels the start; no await between
+			// this check and the attach, so a stop cannot slip in.
+			if (resumedFromWait && this.isHandoffCancelled(sessionId)) {
+				log.info(`Start of ${sessionId} was cancelled; not starting a runner`);
+				return;
+			}
 			const runner = this.createRunnerForType(runnerType, runnerConfig);
 
 			// Store runner by comment ID
 			agentSessionManager.addAgentRunner(sessionId, runner);
+			this.markHandoffAttached(sessionId);
 
 			// Save state after mapping changes
 			await this.savePersistedState();
@@ -5370,12 +5394,14 @@ ${taskSection}`;
 				`Initial prompt built successfully - components: ${assembly.metadata.components.join(", ")}, type: ${assembly.metadata.promptType}, length: ${assembly.userPrompt.length} characters`,
 			);
 
-			const userPrompt = followUpText
-				? `${assembly.userPrompt}\n\n${followUpText}`
-				: assembly.userPrompt;
+			// Prompts that arrived while the work started go into this run.
+			const heldFollowUps = formatFollowUps(this.takeHeldPrompts(sessionId));
+			const userPrompt = [assembly.userPrompt, followUpText, heldFollowUps]
+				.filter(Boolean)
+				.join("\n\n");
 			// A session whose start waits for a runner slot is stored, so a
 			// restart does not lose it.
-			this.journalIfQueued(
+			const journaled = this.journalIfQueued(
 				runnerType,
 				session,
 				sessionId,
@@ -5387,14 +5413,19 @@ ${taskSection}`;
 				return;
 			}
 			// Start session - use streaming mode if supported for ability to add messages later
-			if (runner.supportsStreamingInput && runner.startStreaming) {
-				log.debug(`Starting streaming session`);
-				const sessionInfo = await runner.startStreaming(userPrompt);
-				log.debug(`Streaming session started: ${sessionInfo.sessionId}`);
-			} else {
-				log.debug(`Starting non-streaming session`);
-				const sessionInfo = await runner.start(userPrompt);
-				log.debug(`Non-streaming session started: ${sessionInfo.sessionId}`);
+			try {
+				if (runner.supportsStreamingInput && runner.startStreaming) {
+					log.debug(`Starting streaming session`);
+					const sessionInfo = await runner.startStreaming(userPrompt);
+					log.debug(`Streaming session started: ${sessionInfo?.sessionId}`);
+				} else {
+					log.debug(`Starting non-streaming session`);
+					const sessionInfo = await runner.start(userPrompt);
+					log.debug(`Non-streaming session started: ${sessionInfo?.sessionId}`);
+				}
+			} finally {
+				// The start ended or failed: nothing is left to restore.
+				if (journaled) this.runnerFailover.startSettled(sessionId);
 			}
 			// Note: AgentSessionManager will be initialized automatically when the first system message
 			// is received via handleClaudeMessage() callback
@@ -6034,8 +6065,8 @@ ${taskSection}`;
 		sessionId: string,
 		kind: "start" | "resume",
 		payload: Record<string, unknown>,
-	): void {
-		if (!this.startWillQueue(runnerType)) return;
+	): boolean {
+		if (!this.startWillQueue(runnerType)) return false;
 		this.runnerFailover.journalQueuedStart({
 			kind,
 			sessionId,
@@ -6043,6 +6074,7 @@ ${taskSection}`;
 			issueIdentifier: session.issueContext?.issueIdentifier,
 			payload,
 		});
+		return true;
 	}
 
 	/**
@@ -6074,12 +6106,13 @@ ${taskSection}`;
 			.finally(() => this.runnerFailover.startSettled(sessionId));
 	}
 
-	private beginHandoff(sessionId: string): void {
+	private beginHandoff(sessionId: string, forStart = false): void {
 		if (!this.handoffs.has(sessionId)) {
 			this.handoffs.set(sessionId, {
 				cancelled: false,
 				attached: false,
 				held: [],
+				forStart,
 			});
 		}
 	}
@@ -6089,8 +6122,16 @@ ${taskSection}`;
 		sessionId: string,
 		prompt: HeldPrompt,
 	): boolean {
-		const handoff = this.handoffs.get(sessionId);
-		if (!handoff) return false;
+		let handoff = this.handoffs.get(sessionId);
+		if (!handoff) {
+			// A start is in progress (stored work being started, or a runner that
+			// waits for a slot): the prompt goes to the run that is starting, not
+			// to a second runner.
+			if (!this.runnerFailover.isStarting(sessionId)) return false;
+			this.beginHandoff(sessionId, true);
+			handoff = this.handoffs.get(sessionId);
+			if (!handoff) return false;
+		}
 		handoff.held.push(prompt);
 		this.logger.info(
 			`Holding a prompt for session ${sessionId} until the handoff to the new runner is done`,
@@ -6114,7 +6155,35 @@ ${taskSection}`;
 
 	private requestSessionStopOrCancelHandoff(sessionId: string): void {
 		if (this.cancelHandoff(sessionId)) return;
+		// The stop flag is consumed by the final result of a running runner. With
+		// no runner running (parked work, a runner still queued for a slot) no
+		// result would ever consume it, and the next run would inherit it.
+		const runner = this.agentSessionManager.getSession(sessionId)?.agentRunner;
+		if (!runner?.isRunning()) {
+			this.logger.info(
+				`Stop for session ${sessionId} with no running runner: no stop flag set`,
+			);
+			return;
+		}
 		this.agentSessionManager.requestSessionStop(sessionId);
+	}
+
+	/**
+	 * The start of a session's runner ended (first message, end, failure, work
+	 * parked again or removed). Prompts held while it started are delivered
+	 * through the normal path, or dropped when the work was removed.
+	 */
+	private onStartEnded(
+		sessionId: string,
+		reason: "started" | "settled" | "failed" | "parked" | "removed",
+	): void {
+		const handoff = this.handoffs.get(sessionId);
+		if (!handoff?.forStart) return;
+		if (reason === "removed") {
+			this.handoffs.delete(sessionId);
+			return;
+		}
+		this.endHandoff(sessionId);
 	}
 
 	private isHandoffCancelled(sessionId: string): boolean {
@@ -6195,6 +6264,8 @@ ${taskSection}`;
 				this.agentSessionManager.getSession(sessionId)?.agentRunner?.stop();
 			},
 			endHandoff: (sessionId) => this.endHandoff(sessionId),
+			onStartEnded: (sessionId, reason) => this.onStartEnded(sessionId, reason),
+			validateWork: (work) => this.validateWaitingWork(work),
 			resumeAfterLimit: async (sessionId) => {
 				const session = this.agentSessionManager.getSession(sessionId);
 				const repoId = this.sessionRepositories.get(sessionId);
@@ -6226,8 +6297,56 @@ ${taskSection}`;
 		};
 	}
 
+	/**
+	 * Check stored work before it starts: the issue must still be open and, for
+	 * work that came from a delegation, still delegated to the same agent.
+	 * Reading the issue can fail transiently; that throws and the start is
+	 * retried later. Nothing is changed on the issue.
+	 */
+	private async validateWaitingWork(
+		work: WaitingWork,
+	): Promise<{ ok: true } | { ok: false; reason: string }> {
+		const p = work.payload as Record<string, any>;
+		const issueId =
+			work.issueId ?? (p.agentSession?.issue?.id as string | undefined);
+		const repoId =
+			(p.repositoryId as string | undefined) ??
+			(p.repositoryIds as string[] | undefined)?.[0] ??
+			this.sessionRepositories.get(work.sessionId);
+		const repository = repoId ? this.repositories.get(repoId) : undefined;
+		const workspaceId =
+			(p.linearWorkspaceId as string | undefined) ??
+			(repository ? requireLinearWorkspaceId(repository) : undefined);
+		if (!issueId || !workspaceId) return { ok: true }; // nothing to check against
+		const tracker = this.issueTrackers.get(workspaceId);
+		if (!tracker) {
+			throw new Error(`No issue tracker for workspace ${workspaceId}`);
+		}
+		const issue = await tracker.fetchIssue(issueId);
+		const state = await issue.state;
+		if (state?.type === "completed" || state?.type === "canceled") {
+			return { ok: false, reason: `the issue is ${state.type}` };
+		}
+		const delegateAtPark = p.delegateId as string | null | undefined;
+		if (delegateAtPark && delegateIdOf(issue) !== delegateAtPark) {
+			return { ok: false, reason: "the issue is no longer delegated to Cyrus" };
+		}
+		return { ok: true };
+	}
+
 	/** Start work that waited for a runner (after the reset or a restart). */
-	private async startWaitingWork(work: WaitingWork): Promise<void> {
+	private async startWaitingWork(work: WaitingWork): Promise<unknown> {
+		// Until the runner is attached, prompts are held for it and a stop
+		// cancels the start.
+		this.beginHandoff(work.sessionId, true);
+		try {
+			return await this.startWaitingWorkInner(work);
+		} finally {
+			this.endHandoff(work.sessionId);
+		}
+	}
+
+	private async startWaitingWorkInner(work: WaitingWork): Promise<unknown> {
 		const p = work.payload as Record<string, any>;
 		const followUps = (
 			Array.isArray(p.followUps) ? p.followUps : []
@@ -6240,7 +6359,7 @@ ${taskSection}`;
 				this.logger.warn(
 					`Dropping waiting start for session ${work.sessionId}: repository or session data missing`,
 				);
-				return;
+				return "dropped";
 			}
 			await this.initializeAgentRunner(
 				p.agentSession,
@@ -6253,7 +6372,7 @@ ${taskSection}`;
 				true,
 				formatFollowUps(followUps),
 			);
-			return;
+			return undefined;
 		}
 		const session = this.agentSessionManager.getSession(work.sessionId);
 		const repoId =
@@ -6264,7 +6383,7 @@ ${taskSection}`;
 			this.logger.warn(
 				`Dropping waiting resume for session ${work.sessionId}: session or repository is gone`,
 			);
-			return;
+			return "dropped";
 		}
 		// Every prompt that arrived while the work waited goes into one run.
 		const prompts = [promptOf(p), ...followUps].filter(
@@ -6291,6 +6410,7 @@ ${taskSection}`;
 			p.commentTimestamp,
 			{ afterLimit: Boolean(p.afterLimit), fromWait: true },
 		);
+		return undefined;
 	}
 
 	/**
@@ -6318,7 +6438,15 @@ ${taskSection}`;
 	}): Promise<
 		| { action: "proceed" }
 		| { action: "wait" }
-		| { action: "handoff"; to: "claude" | "gemini"; section: string }
+		| {
+				action: "handoff";
+				to: "claude" | "gemini";
+				section: string;
+				/** Note for the issue; posted by the caller once the handoff is certain. */
+				note?: string;
+				/** Takes the session metadata back when the handoff is cancelled. */
+				revert?: () => void;
+		  }
 	> {
 		if (!this.runnerFailover.isEnabled()) return { action: "proceed" };
 		const { session, sessionId } = args;
@@ -6350,32 +6478,12 @@ ${taskSection}`;
 			: sel.runnerType === "claude" || sel.runnerType === "gemini"
 				? sel.runnerType
 				: undefined;
-		if (!current || !failover.isUnavailable(current)) {
-			return { action: "proceed" };
-		}
-
 		const label = (r: string) => (r === "claude" ? "Claude" : "Gemini");
-		const otherRunner = current === "claude" ? "gemini" : "claude";
-		const explicitCurrent = sel.explicit && sel.runnerType === current;
-
-		if (existing && !explicitCurrent && !failover.isUnavailable(otherRunner)) {
-			// Hand the session over to the other runner.
-			const entry = this.runnerAvailabilityStore.read().unavailable[current];
-			const resetClock = entry ? formatUtcClock(Date.parse(entry.until)) : "";
-			const model =
-				this.runnerSelectionService.getDefaultModelForRunner(otherRunner);
-			session.metadata = {
-				...session.metadata,
-				runnerHandoff: { from: current, to: otherRunner, at: Date.now() },
-			};
-			await this.agentSessionManager.createThoughtActivity(
-				sessionId,
-				`${label(current)} usage limit reached (${entry?.limitName ?? "usage limit"}${resetClock ? `, resets ${resetClock}` : ""}). Continuing on ${label(otherRunner)} (${model}).`,
-			);
+		const buildSection = (stoppedRunner: string): string => {
 			const tail = this.agentSessionManager.getRecentAssistantText(sessionId);
-			const section = [
+			return [
 				"<handoff>",
-				`An earlier agent was working on this issue in this same worktree and was stopped by a ${label(current)} usage limit. You are taking over; do not start over.`,
+				`An earlier agent was working on this issue in this same worktree and was stopped by a ${label(stoppedRunner)} usage limit. You are taking over; do not start over.`,
 				"Before changing anything, inspect the current state: run `git status`, `git log`, and the diff against the base branch, and look for an open pull request for this branch. Continue from where the earlier work stopped.",
 				...(args.interruptedPrompt
 					? [
@@ -6394,7 +6502,54 @@ ${taskSection}`;
 					: []),
 				"</handoff>",
 			].join("\n");
-			return { action: "handoff", to: otherRunner, section };
+		};
+
+		// A runner must never start without context: when the session was handed
+		// to a runner that has no session id of its own for it (the handoff was
+		// cancelled in the middle, its start failed, or it was restored after a
+		// restart), the run is a new run with the full new-session prompt and the
+		// handoff section.
+		if (
+			handoff?.to &&
+			existing === handoff.to &&
+			!(handoff.to === "gemini"
+				? session.geminiSessionId
+				: session.claudeSessionId) &&
+			!failover.isUnavailable(handoff.to)
+		) {
+			return {
+				action: "handoff",
+				to: handoff.to,
+				section: buildSection(handoff.from),
+			};
+		}
+		if (!current || !failover.isUnavailable(current)) {
+			return { action: "proceed" };
+		}
+
+		const otherRunner = current === "claude" ? "gemini" : "claude";
+		const explicitCurrent = sel.explicit && sel.runnerType === current;
+
+		if (existing && !explicitCurrent && !failover.isUnavailable(otherRunner)) {
+			// Hand the session over to the other runner.
+			const entry = this.runnerAvailabilityStore.read().unavailable[current];
+			const resetClock = entry ? formatUtcClock(Date.parse(entry.until)) : "";
+			const model =
+				this.runnerSelectionService.getDefaultModelForRunner(otherRunner);
+			const previousHandoff = session.metadata?.runnerHandoff;
+			session.metadata = {
+				...session.metadata,
+				runnerHandoff: { from: current, to: otherRunner, at: Date.now() },
+			};
+			const section = buildSection(current);
+			const note = `${label(current)} usage limit reached (${entry?.limitName ?? "usage limit"}${resetClock ? `, resets ${resetClock}` : ""}). Continuing on ${label(otherRunner)} (${model}).`;
+			const revert = () => {
+				session.metadata = {
+					...session.metadata,
+					runnerHandoff: previousHandoff,
+				};
+			};
+			return { action: "handoff", to: otherRunner, section, note, revert };
 		}
 
 		// Wait for the reset. Work pinned to one runner waits for that runner;
@@ -6600,10 +6755,12 @@ ${taskSection}`;
 		runnerType: RunnerType,
 		config: AgentRunnerConfig,
 	): IAgentRunner {
-		return capRunnerStarts(
+		const runner = capRunnerStarts(
 			this.buildRunnerForType(runnerType, config),
 			this.runnerSlots,
 		);
+		const origin = this.runnerOrigins.get(config);
+		return origin ? markOriginOnStop(runner, origin) : runner;
 	}
 
 	private buildRunnerForType(
@@ -7848,7 +8005,10 @@ ${input.userComment}
 
 		// Identifies this runner run to its message callback, so a run replaced
 		// after a usage limit can be silenced.
-		const runnerOrigin: RunnerOrigin = { superseded: false };
+		const runnerOrigin: RunnerOrigin = {
+			superseded: false,
+			startedAt: Date.now(),
+		};
 		const result = this.runnerConfigBuilder.buildIssueConfig({
 			session,
 			repository,
@@ -7909,6 +8069,7 @@ ${input.userComment}
 		});
 
 		runnerOrigin.runnerType = result.runnerType;
+		this.runnerOrigins.set(result.config, runnerOrigin);
 		if (
 			result.runnerType === "claude" &&
 			sessionPlatform === "linear" &&
@@ -8711,6 +8872,8 @@ ${input.userComment}
 			commentAuthor,
 			commentTimestamp,
 			afterLimit: options?.afterLimit ?? false,
+			// For the check before a restored start (still delegated?).
+			delegateId: delegateIdOf(fullIssue) ?? null,
 		};
 
 		// Usage limits: hand a session over to the other runner, or park the
@@ -8730,8 +8893,13 @@ ${input.userComment}
 			waitPayload: resumePayload,
 		});
 		if (availabilityPlan.action === "wait") return;
-		if (options?.afterLimit && this.isHandoffCancelled(sessionId)) {
+		const cancelledHandoff = (): boolean => {
+			if (!this.isHandoffCancelled(sessionId)) return false;
+			if (availabilityPlan.action === "handoff") availabilityPlan.revert?.();
 			log.info(`Handoff for ${sessionId} was cancelled; not starting a runner`);
+			return true;
+		};
+		if ((options?.afterLimit || options?.fromWait) && cancelledHandoff()) {
 			return;
 		}
 		let handoffSection: string | undefined;
@@ -8845,10 +9013,19 @@ ${input.userComment}
 				),
 			);
 
+		// The note is posted once the handoff is certain to go ahead (a stop
+		// during these awaits still cancels it).
+		if (availabilityPlan.action === "handoff" && availabilityPlan.note) {
+			if (!cancelledHandoff()) {
+				await this.agentSessionManager.createThoughtActivity(
+					sessionId,
+					availabilityPlan.note,
+				);
+			}
+		}
 		// Last checkpoint before the new runner exists; no await until it is
 		// attached, so a stop cannot slip in between.
-		if (options?.afterLimit && this.isHandoffCancelled(sessionId)) {
-			log.info(`Handoff for ${sessionId} was cancelled; not starting a runner`);
+		if ((options?.afterLimit || options?.fromWait) && cancelledHandoff()) {
 			return;
 		}
 
@@ -8882,11 +9059,17 @@ ${input.userComment}
 
 		// A session whose start waits for a runner slot is stored, so a restart
 		// does not lose it.
-		this.journalIfQueued(runnerType, session, sessionId, "resume", {
-			...resumePayload,
-			// The handoff has been planned already; a restart starts it as such.
-			afterLimit: resumePayload.afterLimit || Boolean(handoffSection),
-		});
+		const journaled = this.journalIfQueued(
+			runnerType,
+			session,
+			sessionId,
+			"resume",
+			{
+				...resumePayload,
+				// The handoff has been planned already; a restart starts it as such.
+				afterLimit: resumePayload.afterLimit || Boolean(handoffSection),
+			},
+		);
 
 		// A run started after a usage limit or after waiting is not awaited:
 		// start() resolves only when the whole session ends, and neither the
@@ -8906,6 +9089,9 @@ ${input.userComment}
 		} catch (error) {
 			log.error(`Failed to start streaming session for ${sessionId}:`, error);
 			throw error;
+		} finally {
+			// The start ended or failed: nothing is left to restore.
+			if (journaled) this.runnerFailover.startSettled(sessionId);
 		}
 	}
 

@@ -95,6 +95,8 @@ describe("EdgeWorker - usage-limit failover wiring (real session manager)", () =
 	const workspacePath = join(TEST_CYRUS_HOME, "wiring-ws", "TEST-123");
 	const savedEnv: Record<string, string | undefined> = {};
 	let worker: any;
+	let issueState: { type: string } | undefined;
+	let issueDelegate: string | undefined;
 	let activities: Array<{ content: any; sessionId: string }>;
 	let claudeConfigs: any[];
 	let geminiConfigs: any[];
@@ -180,6 +182,17 @@ describe("EdgeWorker - usage-limit failover wiring (real session manager)", () =
 			linearWorkspaces: { "test-workspace": { linearToken: "t" } },
 			handlers: {},
 		} as EdgeWorkerConfig);
+		worker.runnerFailover.arm(); // start() does this once the service is ready
+		// The issue the stored work belongs to is open and delegated (checked
+		// before stored work starts).
+		issueState = { type: "started" };
+		issueDelegate = undefined;
+		worker.issueTrackers.set("test-workspace", {
+			fetchIssue: vi.fn(async () => ({
+				state: Promise.resolve(issueState),
+				delegateId: issueDelegate,
+			})),
+		});
 		worker.fetchFullIssueDetails = vi.fn().mockResolvedValue({
 			id: "issue-123",
 			identifier: "TEST-123",

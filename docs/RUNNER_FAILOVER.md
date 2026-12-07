@@ -14,7 +14,9 @@ Optional: `CYRUS_RUNNER_FAILOVER_MARGIN_SECONDS` (default `120`) is added to the
 
 ## Runner caps
 
-`CYRUS_GEMINI_MAX_CONCURRENCY` (default `5`, `0` or `unlimited` for no cap) bounds parallel Gemini / `agy` sessions. `CYRUS_CLAUDE_MAX_CONCURRENCY` bounds parallel Claude sessions the same way; **unset means no cap** (today's behaviour) and it ships unset. The global `maxConcurrentSessions` is unchanged and applies on top. A session over a cap waits for a free slot (FIFO) and the wait survives a restart (see "Queue and parked work").
+`CYRUS_GEMINI_MAX_CONCURRENCY` (default `5`, `0` or `unlimited` for no cap) bounds parallel Gemini / `agy` sessions. `CYRUS_CLAUDE_MAX_CONCURRENCY` bounds parallel Claude sessions with the **same default and parsing**: default `5`, `0` or `unlimited` for no cap, an invalid value means `5`. Sessions beyond the cap wait in a persistent queue in arrival order; nothing is rejected. The global `maxConcurrentSessions` is unchanged and applies on top. A session over a cap waits for a free slot (FIFO) and the wait survives a restart (see "Queue and parked work"). A stop, an unassignment or a closed issue cancels a start that is still waiting for a slot: the runner never starts and the slot goes to the next in line.
+
+`CYRUS_RUNNER_QUEUE_RESTORE=off` makes a boot log and drop every stored entry instead of starting it (see "Queue and parked work").
 
 ## What happens
 
@@ -41,7 +43,9 @@ Gemini has no access to the Claude conversation. It receives the same task promp
 
 ## State file
 
-`<cyrusHome>/runner-availability.json` (on a persistent volume in production). Written atomically (temp file + rename). The `unavailable` part is re-read whenever the file changes, so an operator can edit it by hand and it takes effect without a restart. A missing or unparseable file means "no limits" (a warning is logged for an unparseable file). A write error is logged and the limit then holds from memory: the handoff still happens.
+`<cyrusHome>/runner-availability.json` (on a persistent volume in production). Written atomically (temp file + rename). The `unavailable` part is re-read whenever the file changes, so an operator can edit it by hand and it takes effect without a restart. A missing or unparseable file means "no limits" (a warning is logged for an unparseable file). A write error is logged once per failure state (not on every read) and the limit then holds from memory: the handoff still happens.
+
+**An unreadable file at boot** (not JSON, or another `version`) is moved aside to `runner-availability.json.broken-<timestamp>`, an error that names the file is logged, and Cyrus starts with empty state. Parked or queued work stored in it is not restored; the moved file is kept for the operator. After boot, a file that becomes unreadable by a hand edit is treated as "no limits" with one warning, and the next write restores the state from memory. Stored entries are validated on load: an entry with an unknown id form, a missing field, a `start` without its session data, or older than 8 days is dropped with a warning.
 
 ```json
 {
@@ -64,11 +68,12 @@ Gemini has no access to the Claude conversation. It receives the same task promp
       "requiredRunner": "claude",
       "noted": true,
       "slotQueued": false,
+      "attempts": 1,
       "createdAt": "…",
       "payload": { }
     }
   ],
-  "backoff": { "gemini": { "failures": 2 } },
+  "backoff": { "gemini": { "failures": 2, "markedAt": 1796653375000, "until": 1796654575000 } },
   "notedSessions": ["<agent-session-id>"]
 }
 ```
@@ -83,9 +88,21 @@ One entry per session (`id` is `session:<session id>`), in the order it was queu
 - **Parked by a limit** (`slotQueued: false`): both runners are limited, or the work needs a limited runner. A prompt that arrives while the work waits is added to the entry (`payload.followUps`), and one runner starts with all of them.
 - **Queued for a runner slot** (`slotQueued: true`): a session whose runner start has to wait because `CYRUS_GEMINI_MAX_CONCURRENCY`, `CYRUS_CLAUDE_MAX_CONCURRENCY` or `maxConcurrentSessions` is full.
 
-An entry is removed only when its runner has really started (its first message arrives), or when the session is stopped, the issue is unassigned or closed, or the start failed (an error is posted on the issue). On boot every stored entry is started again in the stored order, once: the slot queue and the sessions stopped by a limit. Work whose runner is still limited keeps waiting. The stored wake times are checked at least once a minute, so removing a limit by hand starts the parked work within a minute.
+An entry is removed only when its runner has really started (its first message arrives), or when the session is stopped, the issue is unassigned or closed, the work can no longer start, or the start failed for good (an error is posted on the issue, once). A stop that arrives while the entry is being started cancels that start.
 
-**The in-memory slot queue itself** (`SessionSemaphore`) is not what is persisted; the entries above are, and they are rebuilt into a queue on boot. One note is posted per wait (also across retries of the same wait); a run that ends without a limit ends the wait.
+**Boot.** Stored entries are started only after `EdgeWorker.start()` has finished its setup (egress proxy, sandbox settings, shared server), in the stored order, one after the other, once: the slot queue and the sessions stopped by a limit. Work whose runner is still limited keeps waiting. Before an entry starts (at boot and at a wake-up) its issue is fetched: if it is completed or canceled, or it is no longer delegated to the agent it was delegated to when the work was stored, the entry is dropped with a log line and **nothing is changed on the issue**. A restored start does not replace a session that already exists. An entry is read from the store again just before it starts, so work stopped, unassigned or extended while an earlier entry starts is handled correctly.
+
+**Failures and loops.**
+
+- A start that fails with an error (a failed Linear call, a failed workspace) is retried after 1, 5 and 15 minutes with the entry stored meanwhile; only then is it dropped, with one error note.
+- Every start attempt is counted in the file (`attempts`) before the start. An entry started three times without reaching its first message (for example because it crashes the process) is dropped at the next boot with one error note, so a bad session cannot restart on every boot.
+- Entries older than 8 days are dropped with a log line.
+- `CYRUS_RUNNER_QUEUE_RESTORE=off`: on boot the stored entries are logged and dropped and nothing starts.
+- `CYRUS_RUNNER_FAILOVER=off` only switches off limit detection, handoff and limit parking. **The slot queue is still stored and restored** (the caps are on by default); a limit-parked entry left from before is simply started.
+
+A prompt that arrives while an entry is being started (or while a runner waits for a slot) is held and delivered to the run that is starting, as during a handoff; it is never sent to a second runner.
+
+**The in-memory slot queue itself** (`SessionSemaphore`) is not what is persisted; the entries above are, and they are rebuilt into a queue on boot. One note is posted per wait (also across retries of the same wait); a run that ends without a limit ends the wait. A stop on a session with no running runner (parked work) removes the work and sets no stop flag.
 
 ## How the limit is detected
 
@@ -96,9 +113,9 @@ Claude (from the messages the SDK emits; `subtype` is not consulted because a li
 
 A `rate_limit_event` with `status: "rejected"` is **not** a limit by itself (extra usage may still serve the requests, see `isUsingOverage`); it only supplies the reset time (the latest rejected window) for the limit message that follows. `allowed` / `allowed_warning` events and other 429 / overload errors are not usage limits.
 
-Reset time: the structured `resetsAt` (epoch seconds). Otherwise parsed from the text printed by the Claude CLI: `resets 3pm (UTC)`, `resets 3:30pm (America/New_York)`, `resets Dec 9, 3pm (UTC)`, `resets Dec 9 at 3pm`, `resets Jan 5, 2027, 9:15am (UTC)`, `resets Aug 8`, `resets in 2h 5m`, `resets at 15:00 UTC`. A time without a date means the next such time, except that a time only a few minutes in the past means "now". Nothing parseable: assume 30 minutes. In every case the runner is unavailable for at least 5 minutes.
+Reset time: the structured `resetsAt` (epoch seconds). Otherwise parsed from the text printed by the Claude CLI: `resets 3pm (UTC)`, `resets 3:30pm (America/New_York)`, `resets Dec 9, 3pm (UTC)`, `resets Dec 9 at 3pm`, `resets Jan 5, 2027, 9:15am (UTC)`, `resets Aug 8`, `resets in 2h 5m`, `resets at 15:00 UTC`. A time without a date means the next such time, except that a time only a few minutes in the past means "now". Nothing parseable: assume 30 minutes. A structured `resetsAt` that is already in the past is stale and does not override a time that can be read from the text. A time with an unknown zone name is not read as UTC; it counts as unparseable. In every case the runner is unavailable for at least 5 minutes.
 
-Gemini / `agy`: nobody has seen the real limit message, so the match is deliberately broad: **any 429 or quota error of the runner is a limit** (`429`, `RESOURCE_EXHAUSTED`, `quota`, `rate limit` in `GEMINI_LIMIT_PATTERNS`, `packages/edge-worker/src/failover/limitDetection.ts`). It is matched only against the runner's own failure (an error result and its error text), never against assistant text or tool output, and never on a session whose stop was requested (stopping the process makes it print its last error lines). The raw failure text is **always logged at warn level** (`Gemini session … failed: …`) so the real wording can be added to the list. A reset time or duration in the text is used when present. Otherwise the retry backs off: 5, 10, 20, 40, then 60 minutes at most; a Gemini run that ends without a limit resets the backoff; the backoff is kept across a restart. A broad match can mistake an unrelated error that mentions 429 or quota for a limit; the cost is a retry delay, not lost work.
+Gemini / `agy`: nobody has seen the real limit message, so the match is deliberately broad: **any 429 or quota error of the runner is a limit** (`429`, `RESOURCE_EXHAUSTED`, `quota`, `rate limit` in `GEMINI_LIMIT_PATTERNS`, `packages/edge-worker/src/failover/limitDetection.ts`). It is matched only against the runner's own failure (an error result and its error text), never against assistant text or tool output, and never on a run that Cyrus stopped itself for any reason (a user stop, a prompt that interrupts the run, a handoff, a shutdown): a stopped process prints its last error lines, which are not a limit. The raw failure text is **always logged at warn level** (`Gemini session … failed: …`) so the real wording can be added to the list. A reset time or duration in the text is used when present. Otherwise the retry backs off: 5, 10, 20, 40, then 60 minutes at most. The backoff steps **by episode, not by session**: sessions that fail at the same moment are one quota event and step it once; only a run that started after the last mark was set steps it again; a Gemini run that ends without a limit resets the backoff; the backoff is kept across a restart. A broad match can mistake an unrelated error that mentions 429 or quota for a limit; the cost is a retry delay, not lost work.
 
 ## Operator test hook
 

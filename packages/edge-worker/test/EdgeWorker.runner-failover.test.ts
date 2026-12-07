@@ -1,4 +1,10 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { LinearClient } from "@linear/sdk";
 import { ClaudeRunner } from "cyrus-claude-runner";
@@ -90,6 +96,8 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 	};
 	const savedEnv: Record<string, string | undefined> = {};
 	let worker: any;
+	let issueState: { type: string } | undefined;
+	let issueDelegate: string | undefined;
 	let manager: any;
 	let session: any;
 	let claudeRunner: any;
@@ -209,7 +217,20 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 			handlers: {},
 		} as EdgeWorkerConfig;
 		worker = new EdgeWorker(config);
+		// start() arms the wake timer once the service is ready; tests that do
+		// not call start() arm it here.
+		worker.runnerFailover.arm();
 		worker.sessionRepositories.set("s1", repo.id);
+		// The issue the stored work belongs to is open and delegated (checked
+		// before stored work starts).
+		issueState = { type: "started" };
+		issueDelegate = undefined;
+		worker.issueTrackers.set("test-workspace", {
+			fetchIssue: vi.fn(async () => ({
+				state: Promise.resolve(issueState),
+				delegateId: issueDelegate,
+			})),
+		});
 		worker.fetchFullIssueDetails = vi.fn().mockResolvedValue({
 			id: "issue-123",
 			identifier: "TEST-123",
@@ -624,6 +645,7 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 		await deliverLimit({ runnerType: "claude", superseded: false });
 		expect(geminiConfigs).toHaveLength(1);
 		session.agentRunner = geminiRunner;
+		geminiRunner.isRunning.mockReturnValue(true); // the new run is going
 		await worker.handleStopSignal(stopWebhook);
 		expect(manager.requestSessionStop).toHaveBeenCalledWith("s1");
 		expect(geminiRunner.stop).toHaveBeenCalled();
@@ -952,16 +974,17 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 			return w;
 		};
 
-		it("unset means no cap and the runner is not wrapped; a value is read like the Gemini variable", () => {
+		it("defaults to a cap of 5 like the Gemini variable; 0 or unlimited means no cap and the runner is not wrapped", () => {
 			const unset = newWorker();
-			expect(unset.claudeRunnerSlots.currentLimit).toBe(
-				Number.POSITIVE_INFINITY,
-			);
-			expect(unset.buildRunnerForType("claude", {})).toBe(claudeRunner);
+			expect(unset.claudeRunnerSlots.currentLimit).toBe(5);
+			expect(unset.buildRunnerForType("claude", {})).not.toBe(claudeRunner); // capped
 			expect(newWorker("3").claudeRunnerSlots.currentLimit).toBe(3);
-			expect(newWorker("junk").claudeRunnerSlots.currentLimit).toBe(
-				Number.POSITIVE_INFINITY,
-			);
+			expect(newWorker("junk").claudeRunnerSlots.currentLimit).toBe(5);
+			for (const off of ["0", "unlimited"]) {
+				const w = newWorker(off);
+				expect(w.claudeRunnerSlots.currentLimit).toBe(Number.POSITIVE_INFINITY);
+				expect(w.buildRunnerForType("claude", {})).toBe(claudeRunner);
+			}
 		});
 
 		it("with a value of 1 the second Claude session waits, is stored while it waits, and starts after the first ends", async () => {
@@ -1070,5 +1093,420 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 		}
 		expect(manager.handleClaudeMessage).toHaveBeenCalledTimes(3);
 		expect(geminiConfigs).toHaveLength(0);
+	});
+
+	// =======================================================================
+	// Review round 2
+	// =======================================================================
+	describe("review round 2", () => {
+		const startEntry = (over: Record<string, unknown> = {}) => ({
+			id: "session:s1",
+			kind: "start",
+			sessionId: "s1",
+			issueId: "issue-123",
+			issueIdentifier: "TEST-123",
+			noted: true,
+			slotQueued: true,
+			createdAt: new Date().toISOString(),
+			payload: {
+				agentSession: {
+					id: "s1",
+					issue: { id: "issue-123", identifier: "TEST-123" },
+				},
+				repositoryIds: ["test-repo"],
+				linearWorkspaceId: "test-workspace",
+				guidance: null,
+				commentBody: null,
+				baseBranchOverrides: [],
+				routingMethod: "label",
+				delegateId: "cyrus-app",
+			},
+			...over,
+		});
+		const writeState = (waiting: unknown[]) => {
+			mkdirSync(TEST_CYRUS_HOME, { recursive: true });
+			writeFileSync(
+				join(TEST_CYRUS_HOME, AVAILABILITY_FILE_NAME),
+				JSON.stringify({ version: 1, unavailable: {}, waiting }),
+			);
+		};
+		/** A new process: new EdgeWorker, same files. Not armed (start() has not finished). */
+		const bootWorker = () => {
+			worker.runnerFailover.dispose();
+			const w: any = new EdgeWorker({
+				proxyUrl: "http://localhost:3000",
+				cyrusHome: TEST_CYRUS_HOME,
+				repositories: [repo],
+				linearWorkspaces: { "test-workspace": { linearToken: "t" } },
+				handlers: {},
+			} as EdgeWorkerConfig);
+			w.sessionRepositories.set("s1", repo.id);
+			w.issueTrackers.set(
+				"test-workspace",
+				worker.issueTrackers.get("test-workspace"),
+			);
+			w.initializeAgentRunner = worker.initializeAgentRunner.bind(w);
+			worker = w;
+			return w;
+		};
+
+		it("R3: a restart does not start stored work for an issue that was closed or taken away during the downtime, and changes nothing on the issue", async () => {
+			writeState([
+				startEntry({ id: "session:s1", sessionId: "s1" }),
+				startEntry({
+					id: "session:s2",
+					sessionId: "s2",
+					issueId: "issue-2",
+					payload: {
+						...(startEntry().payload as object),
+						delegateId: "cyrus-app",
+					},
+				}),
+			]);
+			const w = bootWorker();
+			w.initializeAgentRunner = vi.fn();
+			w.moveIssueToStartedState = vi.fn();
+			// s1: closed during the downtime. s2: delegated to somebody else now.
+			w.issueTrackers.set("test-workspace", {
+				fetchIssue: vi.fn(async (id: string) =>
+					id === "issue-123"
+						? {
+								state: Promise.resolve({ type: "canceled" }),
+								delegateId: "cyrus-app",
+							}
+						: {
+								state: Promise.resolve({ type: "started" }),
+								delegateId: "someone-else",
+							},
+				),
+			});
+			w.runnerFailover.arm();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(w.initializeAgentRunner).not.toHaveBeenCalled();
+			expect(w.moveIssueToStartedState).not.toHaveBeenCalled();
+			expect(w.runnerAvailabilityStore.listWaiting()).toEqual([]);
+			expect(manager.createThoughtActivity).not.toHaveBeenCalled();
+			expect(manager.createErrorActivity).not.toHaveBeenCalled();
+			expect(manager.createResponseActivity).not.toHaveBeenCalled();
+		});
+
+		it("R3: a restored start does not replace a session that already exists", async () => {
+			worker.fetchFullIssueDetails = vi.fn().mockResolvedValue({
+				id: "issue-123",
+				identifier: "TEST-123",
+			});
+			worker.moveIssueToStartedState = vi.fn();
+			worker.gitService.createGitWorktree = vi.fn().mockResolvedValue({
+				path: "/test/workspaces/TEST-123",
+				resolvedBaseBranches: {},
+			});
+			worker.convertLinearIssueToCore = vi.fn(() => ({
+				id: "issue-123",
+				identifier: "TEST-123",
+				branchName: "b",
+			}));
+			worker.downloadIssueAttachments = vi
+				.fn()
+				.mockResolvedValue({ manifest: "" });
+			worker.postRoutingActivity = vi.fn();
+			manager.createCyrusAgentSession = vi.fn();
+			const create = (restored: boolean) =>
+				worker.createCyrusAgentSession(
+					"s1",
+					{ id: "issue-123", identifier: "TEST-123" },
+					[repo],
+					manager,
+					"test-workspace",
+					new Map(),
+					"label",
+					restored,
+				);
+			await create(true); // restored start, session exists
+			expect(manager.createCyrusAgentSession).not.toHaveBeenCalled();
+			await create(false); // a fresh start creates it
+			expect(manager.createCyrusAgentSession).toHaveBeenCalledTimes(1);
+		});
+
+		it("R7: a restarted worker does not start stored work before start() has finished its setup", async () => {
+			writeState([startEntry()]);
+			issueDelegate = "cyrus-app";
+			const w = bootWorker();
+			w.initializeAgentRunner = vi.fn().mockResolvedValue(undefined);
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			expect(w.initializeAgentRunner).not.toHaveBeenCalled();
+			w.runnerFailover.arm(); // what start() does as its last step
+			await vi.advanceTimersByTimeAsync(0);
+			expect(w.initializeAgentRunner).toHaveBeenCalledTimes(1);
+			expect(w.initializeAgentRunner.mock.calls[0][7]).toBe(true); // restored start
+		});
+
+		it("R7: start() arms the stored work only after the shared server is up", async () => {
+			const order: string[] = [];
+			const server: any = (worker as any).sharedApplicationServer;
+			server.start = vi.fn(async () => {
+				order.push("server");
+			});
+			const arm = vi
+				.spyOn(worker.runnerFailover, "arm")
+				.mockImplementation(() => {
+					order.push("arm");
+				});
+			worker.loadPersistedState = vi.fn().mockResolvedValue(undefined);
+			worker.initializeComponents = vi.fn(async () => {
+				order.push("components");
+			});
+			worker.startConfigWatcher = vi.fn();
+			worker.defaultSkillsDeployer = { ensureDeployed: vi.fn() };
+			worker.skillsPluginResolver = { ensureUserPluginScaffolded: vi.fn() };
+			worker.deviceHeartbeat = { start: vi.fn() };
+			worker.isWarmSessionsEnabled = () => false;
+			await worker.start();
+			expect(arm).toHaveBeenCalledTimes(1);
+			expect(order).toEqual(["components", "server", "arm"]);
+		});
+
+		it("R8: CYRUS_RUNNER_QUEUE_RESTORE=off logs and drops stored entries on boot and starts nothing", async () => {
+			writeState([startEntry()]);
+			issueDelegate = "cyrus-app";
+			process.env.CYRUS_RUNNER_QUEUE_RESTORE = "off";
+			try {
+				const w = bootWorker();
+				w.initializeAgentRunner = vi.fn();
+				w.runnerFailover.arm();
+				await vi.advanceTimersByTimeAsync(10 * 60_000);
+				expect(w.initializeAgentRunner).not.toHaveBeenCalled();
+				expect(w.runnerAvailabilityStore.listWaiting()).toEqual([]);
+			} finally {
+				delete process.env.CYRUS_RUNNER_QUEUE_RESTORE;
+			}
+		});
+
+		it("R6: a slot-queued start that fails before its first message does not leave its entry behind", async () => {
+			worker.startWillQueue = () => true; // the start would wait for a slot
+			claudeRunner.startStreaming.mockRejectedValue(new Error("spawn failed"));
+			await expect(
+				worker.resumeAgentSession(
+					session,
+					repo,
+					"s1",
+					manager,
+					"go",
+					"",
+					false,
+				),
+			).rejects.toThrow("spawn failed");
+			expect(worker.runnerAvailabilityStore.listWaiting()).toEqual([]);
+		});
+
+		it("R2: a stop for a session whose runner waits for a slot cancels the queued start and hands the slot to the next", async () => {
+			worker.claudeRunnerSlots = new SessionSemaphore(1);
+			const occupant = worker.claudeRunnerSlots;
+			await occupant.acquire(); // another session holds the only slot
+			const queued = worker.createRunnerForType("claude", {} as any);
+			session.agentRunner = queued;
+			const startPromise = queued.startStreaming("queued session");
+			await vi.advanceTimersByTimeAsync(0);
+			const next = worker.createRunnerForType("claude", {} as any);
+			const nextStart = next.startStreaming("next in line");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(occupant.waiting).toBe(2);
+
+			await worker.handleStopSignal(stopWebhook);
+			await startPromise;
+			expect(occupant.waiting).toBe(1);
+			expect(claudeRunner.startStreaming).not.toHaveBeenCalledWith(
+				"queued session",
+			);
+			expect(manager.requestSessionStop).not.toHaveBeenCalled(); // nothing would consume it
+
+			occupant.release(); // the slot frees
+			await vi.advanceTimersByTimeAsync(0);
+			expect(claudeRunner.startStreaming).toHaveBeenCalledWith("next in line");
+			expect(claudeRunner.startStreaming).not.toHaveBeenCalledWith(
+				"queued session",
+			);
+			void nextStart;
+		});
+
+		it("R11: a session handed to Gemini that has no Gemini session id starts a new run with the full prompt and the handoff section", async () => {
+			// The handoff was written but the Gemini start never happened (a stop in
+			// the middle, a failed start, a restore after a restart).
+			session.metadata.runnerHandoff = {
+				from: "claude",
+				to: "gemini",
+				at: Date.now(),
+			};
+			session.geminiSessionId = undefined;
+			await worker.resumeAgentSession(
+				session,
+				repo,
+				"s1",
+				manager,
+				"a comment",
+				"",
+				false,
+			);
+			expect(geminiConfigs).toHaveLength(1);
+			expect(geminiConfigs[0].resumeSessionId).toBeUndefined();
+			expect(worker.buildSessionPrompt.mock.calls[0][0]).toBe(true); // new-session prompt
+			const prompt = geminiRunner.start.mock.calls[0][0] as string;
+			expect(prompt).toContain("THE TASK PROMPT");
+			expect(prompt).toContain("<handoff>");
+			expect(prompt).toContain("git status");
+			// No second note for a handoff that was announced already.
+			expect(manager.createThoughtActivity).not.toHaveBeenCalled();
+		});
+
+		it("R11: a handoff cancelled by a stop leaves no runnerHandoff behind and posts no note", async () => {
+			const release = holdFetch();
+			const delivery = deliverLimit({
+				runnerType: "claude",
+				superseded: false,
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			await worker.handleStopSignal(stopWebhook);
+			release();
+			await delivery;
+			await vi.advanceTimersByTimeAsync(0);
+			expect(geminiConfigs).toHaveLength(0);
+			expect(session.metadata.runnerHandoff).toBeUndefined();
+			expect(manager.createThoughtActivity).not.toHaveBeenCalled();
+		});
+
+		it("R12: a stop on parked work removes it and sets no stop flag", async () => {
+			const store = worker.runnerAvailabilityStore;
+			for (const r of ["claude", "gemini"] as const) {
+				store.markUnavailable(r, new Date("2026-12-07T15:00:00Z"), {
+					reason: "t",
+				});
+			}
+			await worker.resumeAgentSession(
+				session,
+				repo,
+				"s1",
+				manager,
+				"go",
+				"",
+				false,
+			);
+			expect(store.listWaiting()).toHaveLength(1);
+			await worker.handleStopSignal(stopWebhook);
+			expect(store.listWaiting()).toEqual([]);
+			expect(manager.requestSessionStop).not.toHaveBeenCalled();
+		});
+
+		it("R13: a prompt while stored work is starting is held and delivered to the run that is starting, not to a second runner", async () => {
+			const store = worker.runnerAvailabilityStore;
+			for (const r of ["claude", "gemini"] as const) {
+				store.markUnavailable(r, new Date("2026-12-07T15:00:00Z"), {
+					reason: "t",
+				});
+			}
+			await worker.resumeAgentSession(
+				session,
+				repo,
+				"s1",
+				manager,
+				"go",
+				"",
+				false,
+			);
+			// The check before the start takes a while.
+			let releaseCheck!: () => void;
+			worker.validateWaitingWork = vi.fn(
+				() =>
+					new Promise((resolve) => {
+						releaseCheck = () => resolve({ ok: true });
+					}),
+			);
+			await vi.advanceTimersByTimeAsync(37 * 60_000 + 5_000 + 120_000);
+			expect(worker.runnerFailover.isStarting("s1")).toBe(true);
+
+			await worker.resumeAgentSession(
+				session,
+				repo,
+				"s1",
+				manager,
+				"and also this",
+				"",
+				false,
+			);
+			expect(claudeConfigs.length + geminiConfigs.length).toBe(0); // no second runner
+			releaseCheck();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(claudeConfigs.length + geminiConfigs.length).toBe(1);
+			const runner = geminiConfigs.length ? geminiRunner : claudeRunner;
+			const prompt = (runner.startStreaming ?? runner.start).mock
+				.calls[0][0] as string;
+			expect(prompt).toContain("THE TASK PROMPT");
+			expect(prompt).toContain("and also this");
+		});
+
+		it("R13: a prompt that arrives while a runner waits for a slot goes to it once it has started", async () => {
+			worker.startWillQueue = () => true;
+			claudeRunner.startStreaming.mockReturnValue(new Promise(() => {}));
+			void worker.resumeAgentSession(
+				session,
+				repo,
+				"s1",
+				manager,
+				"go",
+				"",
+				false,
+			);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(worker.runnerFailover.isStarting("s1")).toBe(true);
+
+			await worker.handlePromptWithStreamingCheck(
+				session,
+				repo,
+				"s1",
+				manager,
+				"hold on, one more thing",
+				"",
+				false,
+				[],
+				"test",
+				"test-workspace",
+			);
+			expect(claudeConfigs).toHaveLength(1); // no second runner
+			expect(claudeRunner.addStreamMessage).not.toHaveBeenCalled();
+
+			claudeRunner.isRunning.mockReturnValue(true); // the slot freed, it runs
+			await worker.handleClaudeMessage(
+				"s1",
+				{ type: "assistant", message: { content: [] } },
+				repo.id,
+				{ runnerType: "claude", superseded: false },
+			);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(claudeRunner.addStreamMessage).toHaveBeenCalledWith(
+				expect.stringContaining("hold on, one more thing"),
+			);
+			expect(claudeConfigs).toHaveLength(1);
+		});
+
+		it("R14: a runner that Cyrus stops marks its own run, so its error result is never read as a limit", async () => {
+			const origin: RunnerOrigin = { runnerType: "gemini", superseded: false };
+			const cfg: any = {};
+			worker.runnerOrigins.set(cfg, origin);
+			const runner = worker.createRunnerForType("gemini", cfg);
+			runner.stop();
+			expect(origin.stopped).toBe(true);
+			await worker.handleClaudeMessage(
+				"s1",
+				{
+					type: "result",
+					subtype: "error_during_execution",
+					is_error: true,
+					errors: ["429 RESOURCE_EXHAUSTED quota (stderr of the stopped agy)"],
+				},
+				repo.id,
+				origin,
+			);
+			expect(worker.runnerAvailabilityStore.isAvailable("gemini")).toBe(true);
+			expect(manager.prepareForRunnerHandoff).not.toHaveBeenCalled();
+			expect(manager.handleClaudeMessage).toHaveBeenCalledTimes(1); // forwarded normally
+		});
 	});
 });

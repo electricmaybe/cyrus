@@ -10,7 +10,7 @@
  * kernel OOM killer).
  */
 
-import type { IAgentRunner } from "cyrus-core";
+import type { AgentSessionInfo, IAgentRunner } from "cyrus-core";
 
 /**
  * Counting semaphore with FIFO waiters and a live-adjustable limit.
@@ -47,18 +47,39 @@ export class SessionSemaphore {
 	}
 
 	acquire(): Promise<void> {
+		return this.acquireCancellable().promise.then(() => undefined);
+	}
+
+	/**
+	 * Like {@link acquire}, but the wait can be cancelled: a cancelled waiter
+	 * leaves the queue (the slot goes to the next in line) and `promise`
+	 * resolves to false. Resolves to true once a slot is held.
+	 */
+	acquireCancellable(): { promise: Promise<boolean>; cancel: () => void } {
 		if (this.activeCount < this.limit) {
 			this.activeCount++;
-			return Promise.resolve();
+			return { promise: Promise.resolve(true), cancel: () => {} };
 		}
-		return new Promise<void>((resolve) => {
-			this.waiters.push(resolve);
-			this.onQueued?.(
-				`Session start queued: ${this.activeCount} running at the ` +
-					`maxConcurrentSessions limit of ${this.limit}, ` +
-					`${this.waiters.length} waiting`,
-			);
+		let resolveWait: (granted: boolean) => void = () => {};
+		const promise = new Promise<boolean>((resolve) => {
+			resolveWait = resolve;
 		});
+		const waiter = () => resolveWait(true);
+		this.waiters.push(waiter);
+		this.onQueued?.(
+			`Session start queued: ${this.activeCount} running at the ` +
+				`maxConcurrentSessions limit of ${this.limit}, ` +
+				`${this.waiters.length} waiting`,
+		);
+		return {
+			promise,
+			cancel: () => {
+				const index = this.waiters.indexOf(waiter);
+				if (index === -1) return; // already admitted
+				this.waiters.splice(index, 1);
+				resolveWait(false);
+			},
+		};
 	}
 
 	release(): void {
@@ -109,9 +130,19 @@ export function capRunnerStarts(
 	runner: IAgentRunner,
 	semaphore: SessionSemaphore,
 ): IAgentRunner {
-	const gate = async <T>(run: () => Promise<T>): Promise<T> => {
-		await semaphore.acquire();
+	// A stop of a runner that still waits for its slot cancels the start: the
+	// runner never starts and the slot goes to the next in line.
+	let stopped = false;
+	let cancelWait: (() => void) | undefined;
+	const gate = async <T>(run: () => Promise<T>): Promise<T | undefined> => {
+		if (stopped) return undefined;
+		const wait = semaphore.acquireCancellable();
+		cancelWait = wait.cancel;
+		const granted = await wait.promise;
+		cancelWait = undefined;
+		if (!granted) return undefined;
 		try {
+			if (stopped) return undefined;
 			return await run();
 		} finally {
 			semaphore.release();
@@ -120,18 +151,45 @@ export function capRunnerStarts(
 
 	return new Proxy(runner, {
 		get(target, property, receiver) {
+			if (property === "stop") {
+				return (...args: unknown[]) => {
+					stopped = true;
+					cancelWait?.();
+					return (target.stop as (...a: unknown[]) => unknown)(...args);
+				};
+			}
 			if (property === "start") {
-				return (prompt: string) => gate(() => target.start(prompt));
+				return (prompt: string) =>
+					gate(() => target.start(prompt)) as Promise<AgentSessionInfo>;
 			}
 			if (
 				property === "startStreaming" &&
 				typeof target.startStreaming === "function"
 			) {
+				const startStreaming = target.startStreaming.bind(target);
 				return (initialPrompt?: string) =>
-					// biome-ignore lint/style/noNonNullAssertion: guarded by the typeof check above
-					gate(() => target.startStreaming!(initialPrompt));
+					gate(() =>
+						startStreaming(initialPrompt),
+					) as Promise<AgentSessionInfo>;
 			}
 			return Reflect.get(target, property, receiver);
 		},
 	});
+}
+
+/** Default cap on parallel sessions of one runner type (Claude and Gemini). */
+export const DEFAULT_RUNNER_CONCURRENCY = 5;
+
+/**
+ * Parse a per-runner concurrency variable: unset or invalid = 5, `0` or
+ * `unlimited` = no cap, a number >= 1 = that cap.
+ */
+export function parseRunnerConcurrency(raw: string | undefined): number {
+	if (!raw) return DEFAULT_RUNNER_CONCURRENCY;
+	const value = raw.trim().toLowerCase();
+	if (value === "0" || value === "unlimited") return Number.POSITIVE_INFINITY;
+	const parsed = Number.parseInt(value, 10);
+	return Number.isFinite(parsed) && parsed >= 1
+		? parsed
+		: DEFAULT_RUNNER_CONCURRENCY;
 }

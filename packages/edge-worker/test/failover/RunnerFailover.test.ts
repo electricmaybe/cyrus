@@ -29,14 +29,21 @@ const MARGIN = 120_000;
 
 function makeLogger() {
 	const warn = vi.fn();
+	const error = vi.fn();
 	const logger = {
 		debug: vi.fn(),
 		info: vi.fn(),
 		warn,
-		error: vi.fn(),
+		error,
 	} as unknown as ILogger;
-	return { logger, warn };
+	return { logger, warn, error };
 }
+
+/** What a stored "start" entry must carry to validate on load. */
+const startPayload = {
+	agentSession: { id: "s1" },
+	repositoryIds: ["repo-1"],
+};
 
 const claudeLimitMessages = (resetsAt = RESET_SEC) => [
 	{
@@ -72,7 +79,7 @@ const claudeLimitMessages = (resetsAt = RESET_SEC) => [
 describe("RunnerAvailabilityStore", () => {
 	let home: string;
 	let clock: number;
-	const { logger, warn } = makeLogger();
+	const { logger, warn, error } = makeLogger();
 	const make = () =>
 		new RunnerAvailabilityStore({
 			cyrusHome: home,
@@ -85,6 +92,7 @@ describe("RunnerAvailabilityStore", () => {
 		home = mkdtempSync(join(tmpdir(), "failover-store-"));
 		clock = T0;
 		warn.mockClear();
+		error.mockClear();
 	});
 	afterEach(() => rmSync(home, { recursive: true, force: true }));
 
@@ -123,13 +131,135 @@ describe("RunnerAvailabilityStore", () => {
 		);
 	});
 
-	it("treats a broken file as available and warns", () => {
-		writeFileSync(join(home, AVAILABILITY_FILE_NAME), "{not json");
+	it("treats a file edited into a broken state as available and warns once; parked work stays in memory", () => {
 		const store = make();
+		store.addWaiting({
+			id: "session:s1",
+			kind: "resume",
+			sessionId: "s1",
+			noted: false,
+			createdAt: new Date(T0).toISOString(),
+			payload: {},
+		});
+		writeFileSync(join(home, AVAILABILITY_FILE_NAME), "{not json");
 		expect(store.isAvailable("claude")).toBe(true);
 		expect(warn).toHaveBeenCalledTimes(1);
 		store.isAvailable("claude"); // no repeated warning for the same file
 		expect(warn).toHaveBeenCalledTimes(1);
+		expect(store.listWaiting()).toHaveLength(1);
+	});
+
+	// R9
+	it("an unreadable file at boot is moved aside, named in an error, and the store starts clean", () => {
+		writeFileSync(join(home, AVAILABILITY_FILE_NAME), "{not json");
+		const store = make();
+		expect(store.isAvailable("claude")).toBe(true);
+		expect(store.listWaiting()).toEqual([]);
+		const files = readdirSync(home);
+		const aside = files.find((f) =>
+			f.startsWith(`${AVAILABILITY_FILE_NAME}.broken-`),
+		);
+		expect(aside).toBeDefined();
+		expect(readFileSync(join(home, aside as string), "utf8")).toBe("{not json");
+		expect(error).toHaveBeenCalledTimes(1);
+		expect(String(error.mock.calls[0]?.[0])).toContain(aside as string);
+		// The next write does not overwrite the moved file.
+		store.markUnavailable("claude", new Date(T0 + 10 * 60_000), {
+			reason: "x",
+		});
+		expect(readFileSync(join(home, aside as string), "utf8")).toBe("{not json");
+	});
+
+	it("a file of another version is moved aside at boot", () => {
+		writeFileSync(
+			join(home, AVAILABILITY_FILE_NAME),
+			JSON.stringify({ version: 2, unavailable: {}, waiting: [] }),
+		);
+		make().listWaiting();
+		expect(readdirSync(home).some((f) => f.includes(".broken-"))).toBe(true);
+		expect(error).toHaveBeenCalledTimes(1);
+	});
+
+	// R9: a write failure is logged once per failure state
+	it("logs a write failure once, not on every read, and says when writing works again", () => {
+		const blocker = join(home, "blocker");
+		writeFileSync(blocker, "x"); // a file where the directory should be
+		const failing = new RunnerAvailabilityStore({
+			cyrusHome: join(blocker, "sub"),
+			logger,
+			now: () => clock,
+			marginMs: MARGIN,
+		});
+		failing.markUnavailable("claude", new Date(T0 + 10 * 60_000), {
+			reason: "x",
+		});
+		failing.addWaiting({
+			id: "session:s1",
+			kind: "resume",
+			sessionId: "s1",
+			noted: false,
+			createdAt: new Date(T0).toISOString(),
+			payload: {},
+		});
+		for (let i = 0; i < 5; i++) failing.isAvailable("claude"); // reads retry the heal
+		expect(error).toHaveBeenCalledTimes(1);
+	});
+
+	// R6: validation on load
+	it("drops stored entries that do not validate, and entries older than 8 days, with a warning", () => {
+		const good = {
+			id: "session:ok",
+			kind: "resume",
+			sessionId: "ok",
+			noted: false,
+			createdAt: new Date(T0 - 3600_000).toISOString(),
+			payload: {},
+		};
+		writeFileSync(
+			join(home, AVAILABILITY_FILE_NAME),
+			JSON.stringify({
+				version: 1,
+				unavailable: {},
+				waiting: [
+					good,
+					{ ...good, id: "weird-id", sessionId: "w1" }, // unknown id form
+					{ ...good, id: "session:w2", sessionId: "w2", kind: "other" },
+					{ ...good, id: "session:w3", sessionId: "w3", payload: undefined },
+					{ id: "session:w4", kind: "start" }, // fields missing
+					{
+						...good,
+						id: "session:w5",
+						sessionId: "w5",
+						kind: "start",
+						payload: {}, // start without agentSession
+					},
+					{
+						...good,
+						id: "session:old",
+						sessionId: "old",
+						createdAt: new Date(T0 - 9 * 24 * 3600_000).toISOString(),
+					},
+				],
+			}),
+		);
+		expect(
+			make()
+				.listWaiting()
+				.map((w) => w.id),
+		).toEqual(["session:ok"]);
+		expect(warn.mock.calls.length).toBeGreaterThanOrEqual(6);
+		expect(warn.mock.calls.map((c) => String(c[0])).join("\n")).toContain(
+			"older than 8 days",
+		);
+	});
+
+	// R16
+	it("a reset time already in the past is raised to a 5-minute minimum", () => {
+		const store = make();
+		store.markUnavailable("claude", new Date(T0 - 3600_000), { reason: "x" });
+		expect(Date.parse(store.read().unavailable.claude?.until ?? "")).toBe(
+			T0 + 5 * 60_000,
+		);
 	});
 
 	it("picks up hand edits and deletion without a restart", () => {
@@ -405,7 +535,7 @@ describe("RunnerFailover", () => {
 			sessionId: "s1",
 			issueId: "issue-1",
 			issueIdentifier: "EM-1",
-			payload: { hello: "world" },
+			payload: { ...startPayload },
 			...over,
 		});
 		const limitBoth = () => {
@@ -550,15 +680,42 @@ describe("RunnerFailover", () => {
 			);
 		});
 
-		it("a failed start after the reset is reported on the issue", async () => {
+		it("a failed start is retried after 1, 5 and 15 minutes with the entry stored meanwhile, then reported once", async () => {
 			limitBoth();
-			host.startWaiting.mockRejectedValueOnce(new Error("no worktree"));
-			await build().waitFor(work(), {});
+			host.startWaiting.mockRejectedValue(new Error("no worktree"));
+			await build().waitFor(work(), { note: () => "waiting" });
+			expect(store.hasNoted("s1")).toBe(true);
 			await advance(10 * 60_000 + MARGIN);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+			expect(store.listWaiting()).toHaveLength(1); // not dropped by one failure
+			expect(host.postError).not.toHaveBeenCalled();
+			await advance(60_000);
+			expect(host.startWaiting).toHaveBeenCalledTimes(2);
+			await advance(5 * 60_000 - 1);
+			expect(host.startWaiting).toHaveBeenCalledTimes(2);
+			await advance(1);
+			expect(host.startWaiting).toHaveBeenCalledTimes(3);
+			expect(store.listWaiting()).toHaveLength(1);
+			await advance(15 * 60_000);
+			expect(host.startWaiting).toHaveBeenCalledTimes(4);
+			expect(host.postError).toHaveBeenCalledTimes(1);
 			expect(host.postError).toHaveBeenCalledWith(
 				"s1",
 				expect.stringContaining("no worktree"),
 			);
+			expect(store.listWaiting()).toHaveLength(0);
+			expect(store.hasNoted("s1")).toBe(false); // R16
+		});
+
+		it("one failed start does not drop the work: a later try succeeds", async () => {
+			limitBoth();
+			host.startWaiting.mockRejectedValueOnce(new Error("linear down"));
+			await build().waitFor(work(), {});
+			await advance(10 * 60_000 + MARGIN);
+			expect(store.listWaiting()).toHaveLength(1);
+			await advance(60_000);
+			expect(host.startWaiting).toHaveBeenCalledTimes(2);
+			expect(host.postError).not.toHaveBeenCalled();
 		});
 	});
 
@@ -757,8 +914,8 @@ describe("RunnerFailover", () => {
 			expect(host.startWaiting).toHaveBeenCalledTimes(1);
 		});
 
-		// 6
-		it("a reset time already in the past still makes the runner unavailable for a minimum time", async () => {
+		// 6 + R16: a stale structured reset does not override a readable text time
+		it("a reset time that already passed (stale structured hint) does not override the time in the text", async () => {
 			const failover = build();
 			const o = origin();
 			await inspect(failover, claudeLimitMessages(RESET_SEC - 3600)[0], o);
@@ -774,7 +931,7 @@ describe("RunnerFailover", () => {
 			);
 			expect(failover.isUnavailable("claude")).toBe(true);
 			expect(Date.parse(store.read().unavailable.claude?.until ?? "")).toBe(
-				T0 + 5 * 60_000,
+				RESET_SEC * 1000, // "resets 3pm (UTC)"
 			);
 		});
 
@@ -847,7 +1004,7 @@ describe("RunnerFailover", () => {
 			first.journalQueuedStart({
 				kind: "start",
 				sessionId: "q1",
-				payload: { n: 1 },
+				payload: { ...startPayload, n: 1 },
 			});
 			await first.waitFor(waitWork({ sessionId: "p1" }), {});
 			first.journalQueuedStart({
@@ -859,7 +1016,7 @@ describe("RunnerFailover", () => {
 			first.journalQueuedStart({
 				kind: "start",
 				sessionId: "q1",
-				payload: { n: 99 },
+				payload: { ...startPayload, n: 99 },
 			});
 			expect(store.listWaiting().map((w) => w.sessionId)).toEqual([
 				"q1",
@@ -885,7 +1042,10 @@ describe("RunnerFailover", () => {
 				"p1",
 				"q2",
 			]);
-			expect(host.startWaiting.mock.calls[0]?.[0].payload).toEqual({ n: 1 });
+			expect(host.startWaiting.mock.calls[0]?.[0].payload).toEqual({
+				...startPayload,
+				n: 1,
+			});
 			// Started once: nothing starts them a second time.
 			await advance(5 * 60_000);
 			expect(host.startWaiting).toHaveBeenCalledTimes(3);

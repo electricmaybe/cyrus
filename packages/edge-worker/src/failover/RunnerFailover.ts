@@ -8,9 +8,11 @@ import {
 	rejectedWindowHint,
 	type UsageLimitSignal,
 } from "./limitDetection.js";
-import type {
-	RunnerAvailabilityStore,
-	WaitingWork,
+import {
+	MAX_START_ATTEMPTS,
+	MAX_WAITING_AGE_MS,
+	type RunnerAvailabilityStore,
+	type WaitingWork,
 } from "./RunnerAvailabilityStore.js";
 import {
 	buildSimulatedLimitMessages,
@@ -24,6 +26,13 @@ export interface RunnerOrigin {
 	superseded: boolean;
 	/** Reset information of a rejected rate_limit_event seen in this run. */
 	rejectedHint?: RejectedWindowHint;
+	/** Epoch ms this run was created (steers the Gemini backoff by episode). */
+	startedAt?: number;
+	/**
+	 * Set when Cyrus itself stopped this run (user stop, prompt interrupt,
+	 * handoff, shutdown). Its error result is never a usage limit.
+	 */
+	stopped?: boolean;
 }
 
 /** A user prompt kept with parked work (several can arrive while it waits). */
@@ -55,8 +64,28 @@ export interface FailoverHost {
 	 * between handing it to the other runner and waiting.
 	 */
 	resumeAfterLimit(sessionId: string): Promise<void>;
-	/** Start / resume waiting work now that a runner is available. */
-	startWaiting(work: WaitingWork): Promise<void>;
+	/**
+	 * Check stored work before it starts (issue still open and still delegated).
+	 * Throws on a transient failure (the start is retried later).
+	 */
+	validateWork?(
+		work: WaitingWork,
+	): Promise<{ ok: true } | { ok: false; reason: string }>;
+	/**
+	 * Start / resume waiting work now that a runner is available. Returns
+	 * "dropped" when the work cannot start any more (the entry is removed).
+	 */
+	startWaiting(work: WaitingWork): Promise<unknown>;
+	/**
+	 * The start of a session's runner ended: the first message arrived
+	 * ("started"), it ended or failed ("settled" / "failed"), work was parked
+	 * again ("parked") or removed ("removed"). Prompts held while it was
+	 * starting are delivered (or dropped on "removed").
+	 */
+	onStartEnded?(
+		sessionId: string,
+		reason: "started" | "settled" | "failed" | "parked" | "removed",
+	): void;
 	postNote(sessionId: string, text: string): Promise<void>;
 	/** Surface a failure on the issue; never fail silently. */
 	postError(sessionId: string, text: string): Promise<void>;
@@ -70,6 +99,10 @@ export interface RunnerFailoverOptions {
 	/** Whether the feature is on (default runner Claude, Gemini configured, not switched off). */
 	isEnabled: () => boolean;
 	now?: () => number;
+	/** Do not start stored work before `arm()` (the service is not ready yet). */
+	deferWake?: boolean;
+	/** False (CYRUS_RUNNER_QUEUE_RESTORE=off): stored entries are dropped at boot. */
+	restoreEnabled?: () => boolean;
 }
 
 export function formatUtcClock(ms: number): string {
@@ -93,8 +126,16 @@ export class RunnerFailover {
 	private readonly now: () => number;
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private readonly handoffsInFlight = new Set<string>();
+	private deferred: boolean;
+	private booted = false;
+	private readonly restoreEnabled: () => boolean;
+	/** Failed start attempts per entry, and when the next try may happen. */
+	private readonly retries = new Map<string, number>();
+	private readonly retryAt = new Map<string, number>();
 
 	constructor(options: RunnerFailoverOptions) {
+		this.deferred = options.deferWake ?? false;
+		this.restoreEnabled = options.restoreEnabled ?? (() => true);
 		this.store = options.store;
 		this.host = options.host;
 		this.logger = options.logger;
@@ -153,7 +194,10 @@ export class RunnerFailover {
 		}
 
 		let signal: UsageLimitSignal | null;
-		const stopRequested = this.host.isStopRequested(sessionId);
+		// A run Cyrus stopped itself (user stop, prompt interrupt, handoff,
+		// shutdown) reports its last stderr lines as an error: never a limit.
+		const stopRequested =
+			this.host.isStopRequested(sessionId) || origin.stopped === true;
 		if (runner === "claude") {
 			signal = stopRequested
 				? null
@@ -188,7 +232,9 @@ export class RunnerFailover {
 		if (signal.resetSource === "default" && runner === "gemini") {
 			// No reset time could be read: retry with a growing delay instead of
 			// assuming a fixed one.
-			const ms = this.guardValue(() => this.store.nextBackoffMs("gemini"));
+			const ms = this.guardValue(() =>
+				this.store.nextBackoffMs("gemini", origin.startedAt),
+			);
 			if (ms !== undefined) {
 				resetAt = new Date(now.getTime() + ms);
 				reasonSuffix = ` (reset time unknown, backoff ${Math.round(ms / 60_000)} min)`;
@@ -263,11 +309,14 @@ export class RunnerFailover {
 			msg.message?.content as Array<{ type?: string }>
 		).some((b) => b?.type === "tool_result");
 		if (!hasToolResult) return;
+		// Only Linear issue sessions can be handed over; never fire for others.
+		if (!this.host.getSessionInfo(args.sessionId)?.handoffCapable) return;
 		const spec = consumeSimulatedLimit(
 			this.cyrusHome,
 			args.issueIdentifier,
 			args.runner,
 			this.logger,
+			this.now(),
 		);
 		if (!spec) return;
 		const messages = buildSimulatedLimitMessages(
@@ -363,26 +412,32 @@ export class RunnerFailover {
 			};
 		}
 		const wakeAt = this.wakeTimeFor(entry) ?? this.now();
+		let noteText: string | undefined;
 		if (!entry.noted && options.note) {
-			const text = options.note(wakeAt);
-			if (text) {
+			noteText = options.note(wakeAt);
+			if (noteText) {
 				entry.noted = true;
 				this.guard(() => this.store.setNoted(work.sessionId, true));
-				try {
-					await this.host.postNote(work.sessionId, text);
-				} catch (error) {
-					this.logger.warn(
-						`Could not post waiting note for session ${work.sessionId}:`,
-						error,
-					);
-				}
 			}
 		}
+		// Store first, then post: a stop, an unassignment or another prompt that
+		// arrives while the note is being posted finds the entry.
 		this.store.addWaiting(entry);
 		this.logger.warn(
 			`Work for session ${work.sessionId} (${work.issueIdentifier ?? "?"}) is waiting until about ${new Date(wakeAt).toISOString()}`,
 		);
 		this.safeArm();
+		if (noteText) {
+			try {
+				await this.host.postNote(work.sessionId, noteText);
+			} catch (error) {
+				this.logger.warn(
+					`Could not post waiting note for session ${work.sessionId}:`,
+					error,
+				);
+			}
+		}
+		this.host.onStartEnded?.(work.sessionId, "parked");
 	}
 
 	/**
@@ -393,7 +448,9 @@ export class RunnerFailover {
 		const id = RunnerFailover.waitingId(sessionId);
 		if (!this.starting.has(id)) return;
 		this.starting.delete(id);
+		this.retries.delete(id);
 		this.store.removeWaiting((w) => w.id === id);
+		this.host.onStartEnded?.(sessionId, "started");
 	}
 
 	/**
@@ -440,7 +497,10 @@ export class RunnerFailover {
 		const removed = this.store.removeWaiting(predicate);
 		for (const w of removed) {
 			this.starting.delete(w.id);
+			this.retries.delete(w.id);
+			this.retryAt.delete(w.id);
 			this.guard(() => this.store.setNoted(w.sessionId, false));
+			this.host.onStartEnded?.(w.sessionId, "removed");
 		}
 		if (removed.length > 0) {
 			this.logger.info(
@@ -450,8 +510,34 @@ export class RunnerFailover {
 		}
 	}
 
-	/** Load the waiting list from the state file and (re)arm the timer. */
+	/**
+	 * Load the waiting list from the state file and (re)arm the timer. The
+	 * first call is the boot: with the restore switched off the stored entries
+	 * are logged and dropped, and nothing starts.
+	 */
 	arm(): void {
+		this.deferred = false;
+		if (!this.booted) {
+			this.booted = true;
+			if (!this.restoreEnabled()) {
+				const dropped = this.guardValue(() =>
+					this.store.removeWaiting(() => true),
+				);
+				if (dropped && dropped.length > 0) {
+					this.logger.warn(
+						`CYRUS_RUNNER_QUEUE_RESTORE=off: dropping ${dropped.length} stored entr${dropped.length === 1 ? "y" : "ies"} without starting them: ${dropped
+							.map(
+								(w) =>
+									`${w.sessionId} (${w.issueIdentifier ?? "?"}, ${w.kind}${w.slotQueued ? ", slot queue" : ""})`,
+							)
+							.join(", ")}`,
+					);
+					for (const w of dropped) {
+						this.guard(() => this.store.setNoted(w.sessionId, false));
+					}
+				}
+			}
+		}
 		this.safeArm();
 	}
 
@@ -471,13 +557,14 @@ export class RunnerFailover {
 	private armTimer(): void {
 		if (this.timer) clearTimeout(this.timer);
 		this.timer = null;
+		if (this.deferred) return;
 		const waiting = this.store
 			.listWaiting()
 			.filter((w) => !this.starting.has(w.id));
 		if (waiting.length === 0) return;
 		let earliest = Number.POSITIVE_INFINITY;
 		for (const w of waiting) {
-			earliest = Math.min(earliest, this.wakeTimeFor(w) ?? this.now());
+			earliest = Math.min(earliest, this.readyAt(w));
 		}
 		// Look again at least once a minute: the state file may have been edited
 		// by hand (a limit removed) and the wake time is then earlier.
@@ -491,14 +578,40 @@ export class RunnerFailover {
 		this.timer.unref?.();
 	}
 
+	/** Earliest instant an entry may start: runner availability and retry pause. */
+	private readyAt(w: WaitingWork): number {
+		return Math.max(
+			this.wakeTimeFor(w) ?? this.now(),
+			this.retryAt.get(w.id) ?? 0,
+		);
+	}
+
 	private async wake(): Promise<void> {
 		this.timer = null;
+		if (this.deferred) return;
 		try {
-			// In stored order: the order work was queued in.
-			for (const work of this.store.listWaiting()) {
-				if (this.starting.has(work.id)) continue;
-				const wakeAt = this.wakeTimeFor(work);
-				if (wakeAt !== undefined && wakeAt > this.now()) continue; // still limited
+			// In stored order: the order work was queued in. The list is only the
+			// order; every entry is read again just before it starts, because
+			// starting an earlier one takes a while (workspace, setup script) and
+			// work may have been stopped, closed or extended meanwhile.
+			for (const id of this.store.listWaiting().map((w) => w.id)) {
+				const work = this.store.getWaiting(id);
+				if (!work || this.starting.has(id)) continue;
+				if (this.readyAt(work) > this.now()) continue; // limited or pausing
+				if (this.now() - Date.parse(work.createdAt) > MAX_WAITING_AGE_MS) {
+					this.logger.warn(
+						`Dropping waiting work ${id}: older than 8 days (created ${work.createdAt})`,
+					);
+					this.dropEntry(work);
+					continue;
+				}
+				if ((work.attempts ?? 0) >= MAX_START_ATTEMPTS) {
+					await this.giveUp(
+						work,
+						`This work was started ${MAX_START_ATTEMPTS} times without producing any output (the process may be crashing while it starts). It was removed from the queue and will not be retried automatically.`,
+					);
+					continue;
+				}
 				// The entry stays stored until the runner has really started (first
 				// message), so a restart in between does not lose it. If the start
 				// path finds the runner limited again it calls waitFor(fromWake).
@@ -514,21 +627,85 @@ export class RunnerFailover {
 		}
 	}
 
+	private dropEntry(work: WaitingWork): void {
+		this.starting.delete(work.id);
+		this.retries.delete(work.id);
+		this.retryAt.delete(work.id);
+		this.guard(() => {
+			this.store.removeWaiting((w) => w.id === work.id);
+			this.store.setNoted(work.sessionId, false);
+		});
+		this.host.onStartEnded?.(work.sessionId, "removed");
+	}
+
+	/** Remove an entry for good and say so once on the issue. */
+	private async giveUp(work: WaitingWork, text: string): Promise<void> {
+		this.logger.error(`Giving up on waiting work ${work.id}: ${text}`);
+		this.dropEntry(work);
+		await this.reportFailure(work.sessionId, text);
+	}
+
 	private async startWork(work: WaitingWork): Promise<void> {
+		const id = work.id;
+		// Counted and stored before the start: a start that crashes the process
+		// is still counted at the next boot.
+		this.guard(() => this.store.beginAttempt(id));
 		try {
-			await this.host.startWaiting(work);
-			// Back to waiting (a runner was limited again): not in flight any more.
-			if (this.reparked.delete(work.id)) this.starting.delete(work.id);
+			if (this.host.validateWork) {
+				const verdict = await this.host.validateWork(work);
+				if (!verdict.ok) {
+					// The issue is closed or taken away from Cyrus: nothing changes on it.
+					this.logger.warn(
+						`Dropping waiting work for session ${work.sessionId} (${work.issueIdentifier ?? "?"}): ${verdict.reason}`,
+					);
+					this.dropEntry(work);
+					return;
+				}
+			}
+			// A stop, unassignment or follow-up may have arrived meanwhile.
+			const fresh = this.store.getWaiting(id);
+			if (!fresh) {
+				this.starting.delete(id);
+				return;
+			}
+			const result = await this.host.startWaiting(fresh);
+			if (result === "dropped") {
+				this.logger.warn(
+					`Dropping waiting work for session ${work.sessionId}: it can no longer start`,
+				);
+				this.dropEntry(work);
+				return;
+			}
+			this.retries.delete(id);
+			this.retryAt.delete(id);
+			// Back to waiting (a runner was limited again): not in flight any more,
+			// and not a real start either.
+			if (this.reparked.delete(id)) {
+				this.starting.delete(id);
+				this.guard(() => this.store.undoAttempt(id));
+			}
 		} catch (error) {
 			this.logger.error(
 				`Failed to start waiting work for session ${work.sessionId}:`,
 				error,
 			);
-			this.starting.delete(work.id);
-			this.reparked.delete(work.id);
-			this.store.removeWaiting((w) => w.id === work.id);
-			await this.reportFailure(
-				work.sessionId,
+			this.starting.delete(id);
+			this.reparked.delete(id);
+			// A thrown error is a failed call, not a start that stalled.
+			this.guard(() => this.store.undoAttempt(id));
+			this.host.onStartEnded?.(work.sessionId, "failed");
+			const failures = this.retries.get(id) ?? 0;
+			if (failures < START_RETRY_DELAYS_MS.length) {
+				this.retries.set(id, failures + 1);
+				const pause = START_RETRY_DELAYS_MS[failures] as number;
+				this.retryAt.set(id, this.now() + pause);
+				this.logger.warn(
+					`Will retry starting work for session ${work.sessionId} in ${Math.round(pause / 60_000)} min (the entry stays stored)`,
+				);
+				return;
+			}
+			await this.giveUp(
+				work,
 				`Could not start this work after the usage limit reset: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
@@ -539,7 +716,9 @@ export class RunnerFailover {
 		const id = RunnerFailover.waitingId(sessionId);
 		// Only an entry of this start; work parked again in the meantime stays.
 		if (!this.starting.delete(id)) return;
+		this.retries.delete(id);
 		this.store.removeWaiting((w) => w.id === id);
+		this.host.onStartEnded?.(sessionId, "settled");
 	}
 
 	private guard(fn: () => void): void {
@@ -574,6 +753,8 @@ export class RunnerFailover {
 }
 
 const WAKE_CHECK_INTERVAL_MS = 60_000;
+/** Pauses before the retries of a start that failed with an error (1, 5, 15 min). */
+const START_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
 
 export function promptOf(payload: Record<string, unknown>): WaitingPrompt {
 	return {
@@ -604,4 +785,30 @@ function withFollowUp(work: WaitingWork, prompt: WaitingPrompt): WaitingWork {
 		...work,
 		payload: { ...work.payload, followUps: [...followUps, prompt] },
 	};
+}
+
+/**
+ * Wrap a runner so a `stop()` / `interrupt()` marks its run as stopped by
+ * Cyrus. The error result of such a run (a stopped agy process reports its
+ * last stderr lines) is never a usage limit.
+ */
+export function markOriginOnStop<T extends object>(
+	runner: T,
+	origin: RunnerOrigin,
+): T {
+	return new Proxy(runner, {
+		get(target, property, receiver) {
+			const value = Reflect.get(target, property, receiver);
+			if (
+				(property === "stop" || property === "interrupt") &&
+				typeof value === "function"
+			) {
+				return (...args: unknown[]) => {
+					origin.stopped = true;
+					return (value as (...a: unknown[]) => unknown).apply(target, args);
+				};
+			}
+			return value;
+		},
+	});
 }

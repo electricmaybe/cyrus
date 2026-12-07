@@ -1,9 +1,21 @@
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import {
+	existsSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { ILogger } from "cyrus-core";
 import type { LimitRunner } from "./limitDetection.js";
 
 export const SIMULATE_LIMIT_FILE_NAME = "debug-simulate-limit.json";
+
+/** A hook file older than this is ignored (a forgotten file must not fire). */
+export const SIMULATE_MAX_AGE_MS = 60 * 60 * 1000;
+/** Largest simulated reset delay. */
+export const SIMULATE_MAX_RESET_SECONDS = 3600;
+const staleWarned = new Set<string>();
 
 export interface SimulatedLimitSpec {
 	issue: string;
@@ -22,9 +34,35 @@ export function consumeSimulatedLimit(
 	issueIdentifier: string | undefined,
 	runner: LimitRunner,
 	logger: ILogger,
+	now: number = Date.now(),
 ): SimulatedLimitSpec | null {
 	const path = join(cyrusHome, SIMULATE_LIMIT_FILE_NAME);
 	if (!issueIdentifier || !existsSync(path)) return null;
+	try {
+		const ageMs = now - statSync(path).mtimeMs;
+		if (ageMs > SIMULATE_MAX_AGE_MS) {
+			const key = `${path}:${statSync(path).mtimeMs}`;
+			if (!staleWarned.has(key)) {
+				staleWarned.add(key);
+				logger.warn(
+					`${path} is older than one hour; ignoring it (write it again to simulate a limit)`,
+				);
+			}
+			return null;
+		}
+	} catch {
+		return null;
+	}
+	const rejectFile = (why: string): null => {
+		const target = `${path}.rejected-${new Date(now).toISOString().replace(/[:.]/g, "-")}`;
+		try {
+			renameSync(path, target);
+			logger.warn(`${path} ${why}; moved it to ${target}`);
+		} catch {
+			logger.warn(`${path} ${why}; could not move it aside`);
+		}
+		return null;
+	};
 	let spec: SimulatedLimitSpec;
 	try {
 		const raw = JSON.parse(readFileSync(path, "utf8")) as Record<
@@ -37,20 +75,18 @@ export function consumeSimulatedLimit(
 			typeof raw.resetInSeconds !== "number" ||
 			!(raw.resetInSeconds > 0)
 		) {
-			logger.warn(`${path} is not a valid simulate-limit spec; ignoring`);
-			return null;
+			return rejectFile("is not a valid simulate-limit spec");
 		}
 		spec = {
 			issue: raw.issue,
 			runner: raw.runner,
 			type: typeof raw.type === "string" ? raw.type : "five_hour",
-			resetInSeconds: raw.resetInSeconds,
+			resetInSeconds: Math.min(raw.resetInSeconds, SIMULATE_MAX_RESET_SECONDS),
 		};
 	} catch (error) {
-		logger.warn(
-			`${path} could not be read; ignoring: ${error instanceof Error ? error.message : String(error)}`,
+		return rejectFile(
+			`could not be read (${error instanceof Error ? error.message : String(error)})`,
 		);
-		return null;
 	}
 	if (
 		spec.issue.toLowerCase() !== issueIdentifier.toLowerCase() ||
