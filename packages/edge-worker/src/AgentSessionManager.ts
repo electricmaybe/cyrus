@@ -454,6 +454,11 @@ export class AgentSessionManager extends EventEmitter {
 		return true;
 	}
 
+	/** True while a user stop for the session is pending (not yet consumed). */
+	isSessionStopRequested(linearAgentActivitySessionId: string): boolean {
+		return this.stopRequestedSessions.has(linearAgentActivitySessionId);
+	}
+
 	requestSessionStop(linearAgentActivitySessionId: string): void {
 		this.stopRequestedSessions.add(linearAgentActivitySessionId);
 	}

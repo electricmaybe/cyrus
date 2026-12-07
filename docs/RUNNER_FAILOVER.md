@@ -12,6 +12,10 @@ CYRUS_RUNNER_FAILOVER=off      # also: 0, false, no, disabled
 
 Optional: `CYRUS_RUNNER_FAILOVER_MARGIN_SECONDS` (default `120`) is added to the reset time before Claude counts as available again.
 
+## Runner caps
+
+`CYRUS_GEMINI_MAX_CONCURRENCY` (default `5`, `0` or `unlimited` for no cap) bounds parallel Gemini / `agy` sessions. `CYRUS_CLAUDE_MAX_CONCURRENCY` bounds parallel Claude sessions the same way; **unset means no cap** (today's behaviour) and it ships unset. The global `maxConcurrentSessions` is unchanged and applies on top. A session over a cap waits for a free slot (FIFO) and the wait survives a restart (see "Queue and parked work").
+
 ## What happens
 
 | Situation | Behaviour |
@@ -19,24 +23,25 @@ Optional: `CYRUS_RUNNER_FAILOVER_MARGIN_SECONDS` (default `120`) is added to the
 | A Claude session hits the limit | Same Linear agent session, worktree and branch continue on Gemini. One short note is posted. The limit text is never posted as a response or error, and a parent session is not resumed with it. |
 | New session, no explicit runner | Starts on Gemini (model from `geminiDefaultModel`, `gemini-4-neon` for `agy`). A repository default runner is a default, not an explicit choice. |
 | New session with an explicit selector (`[agent=…]`, `[model=…]`, agent/model/`provider/model` label) | The selector wins. An explicit Claude session **waits** for the reset instead of moving to Gemini. |
-| Existing Claude session prompted again while Claude is limited | Handed over to Gemini like a limited session, unless it has an explicit Claude selector (then it waits). |
+| Existing Claude session prompted again while Claude is limited | Handed over to Gemini like a limited session, unless it has an explicit Claude selector (then it waits). This includes a session that finished earlier and is idle: it has a Claude conversation id, but the resume path hands it over instead of resuming that conversation. Gemini gets the issue, the same worktree, a short summary of the earlier work (the tail of what Cyrus recorded) and the user's prompt. |
 | After the reset + margin | New sessions go to Claude again. Sessions already on Gemini finish on Gemini. |
-| Gemini hits a limit | Detected from the `agy` result / gemini-cli error text. A session that was running on Gemini is handed to Claude if Claude is available. |
+| Gemini hits a limit | Detected from the runner's own error result (see below). A session that was running on Gemini is handed to Claude if Claude is available. |
 | Both limited | The work is stored, one note is posted ("Claude and Gemini are both at their usage limit. This work continues automatically at about HH:MM UTC."), and it starts at the earlier reset + margin on whichever runner is free. |
 
 A handed-over session stays on Gemini for the rest of its life, including later user prompts. The Gemini concurrency cap (`CYRUS_GEMINI_MAX_CONCURRENCY`, default 5) still applies; a handed-over session may wait for a slot.
 
-Gemini has no access to the Claude conversation. It receives the same task prompt a new session would get plus a `<handoff>` section: an earlier agent worked in this worktree and was stopped by a usage limit; inspect `git status`, `git log`, the diff against the base branch and any open PR; continue, do not start over. The tail of the earlier work Cyrus holds (last assistant messages, at most ~4000 characters) is included.
+Gemini has no access to the Claude conversation. It receives the same task prompt a new session would get plus a `<handoff>` section: an earlier agent worked in this worktree and was stopped by a usage limit; inspect `git status`, `git log`, the diff against the base branch and any open PR; continue, do not start over. The tail of the earlier work Cyrus holds (last assistant messages, at most ~4000 characters) is included, and so is the request of the interrupted turn. A prompt the user sends while the handoff is under way is held and delivered to the new runner (never to the old one); a stop signal during the handoff cancels it, so no new runner starts and no stop flag is left behind.
 
 ### Scope
 
 - Mid-session handoff is for **Linear issue sessions**.
-- **GitHub / GitLab PR sessions and chat sessions**: new sessions respect availability (a default choice of Claude goes to Gemini while Claude is limited). A *running* one that hits the limit is not handed over: the limit is recorded (so new sessions fail over) and the session ends as it did before.
+- **GitHub / GitLab PR sessions**: new sessions respect availability (a default choice of Claude goes to Gemini while Claude is limited). A *running* one that hits the limit is not handed over: the limit is recorded (so new sessions fail over) and the session ends as it did before.
+- **Chat sessions (Slack, Zulip)**: a new chat session with no explicit runner starts on Gemini while Claude is limited. A running chat session is not handed over and its messages do not feed detection; a resumed chat session keeps its runner.
 - **Model-specific limits** (for example an Opus-only weekly limit): Claude is treated as unavailable as a whole.
 
 ## State file
 
-`<cyrusHome>/runner-availability.json` (on a persistent volume in production). Written atomically (temp file + rename). Re-read whenever the file changes, so an operator can edit or delete it by hand and it takes effect without a restart. A missing or unparseable file means "available" (a warning is logged for an unparseable file).
+`<cyrusHome>/runner-availability.json` (on a persistent volume in production). Written atomically (temp file + rename). The `unavailable` part is re-read whenever the file changes, so an operator can edit it by hand and it takes effect without a restart. A missing or unparseable file means "no limits" (a warning is logged for an unparseable file). A write error is logged and the limit then holds from memory: the handoff still happens.
 
 ```json
 {
@@ -44,43 +49,56 @@ Gemini has no access to the Claude conversation. It receives the same task promp
   "unavailable": {
     "claude": {
       "until": "2026-12-07T15:00:00.000Z",
-      "reason": "rate_limit_event",
+      "reason": "assistant_message",
       "limitName": "5-hour limit",
       "recordedAt": "2026-12-07T14:22:55.200Z"
     }
   },
   "waiting": [
     {
-      "id": "start:<agent-session-id>",
+      "id": "session:<agent-session-id>",
       "kind": "start",
       "sessionId": "<agent-session-id>",
       "issueId": "…",
       "issueIdentifier": "EM-1234",
       "requiredRunner": "claude",
       "noted": true,
+      "slotQueued": false,
       "createdAt": "…",
       "payload": { }
     }
-  ]
+  ],
+  "backoff": { "gemini": { "failures": 2 } },
+  "notedSessions": ["<agent-session-id>"]
 }
 ```
 
-- `unavailable.<runner>.until` is the reset time; the runner counts as available at `until` + margin. To clear a limit by hand, remove the runner's entry (or the file).
-- `waiting` is the stored work (`kind` is `start` for a session that had not started yet, `resume` for an existing session). It is re-armed on process start; work whose time has passed starts at once. A stop signal, an unassignment or a closed issue removes it.
+- `unavailable.<runner>.until` is the reset time; the runner counts as available at `until` + margin. A detected limit always lasts at least 5 minutes, so a reset time already in the past cannot cause a stop/resume loop. **To clear a limit by hand, remove the runner's entry** (or delete the file): this clears limits only.
+- `waiting`, `backoff` and `notedSessions` are kept in memory by the running process, which is the source of truth, and written back on every change. Deleting the file, or saving a broken edit, therefore does **not** drop parked work: the next write (or the next check, when the file is missing) restores it. Do not edit `waiting` by hand; stop the session or unassign the issue instead.
+
+## Queue and parked work
+
+One entry per session (`id` is `session:<session id>`), in the order it was queued in. Two kinds of work are stored:
+
+- **Parked by a limit** (`slotQueued: false`): both runners are limited, or the work needs a limited runner. A prompt that arrives while the work waits is added to the entry (`payload.followUps`), and one runner starts with all of them.
+- **Queued for a runner slot** (`slotQueued: true`): a session whose runner start has to wait because `CYRUS_GEMINI_MAX_CONCURRENCY`, `CYRUS_CLAUDE_MAX_CONCURRENCY` or `maxConcurrentSessions` is full.
+
+An entry is removed only when its runner has really started (its first message arrives), or when the session is stopped, the issue is unassigned or closed, or the start failed (an error is posted on the issue). On boot every stored entry is started again in the stored order, once: the slot queue and the sessions stopped by a limit. Work whose runner is still limited keeps waiting. The stored wake times are checked at least once a minute, so removing a limit by hand starts the parked work within a minute.
+
+**The in-memory slot queue itself** (`SessionSemaphore`) is not what is persisted; the entries above are, and they are rebuilt into a queue on boot. One note is posted per wait (also across retries of the same wait); a run that ends without a limit ends the wait.
 
 ## How the limit is detected
 
-Claude (from the messages the SDK emits; `subtype` is not consulted because a limit result has `subtype: "success"` with `is_error: true`):
+Claude (from the messages the SDK emits; `subtype` is not consulted because a limit result has `subtype: "success"` with `is_error: true`). A limit is only:
 
-- `rate_limit_event` with `rate_limit_info.status === "rejected"` (`allowed` / `allowed_warning` never trigger),
-- an assistant message with `error: "rate_limit"` and `api_error: "usage_limit_reached"`,
+- an assistant message with `error: "rate_limit"` and `api_error: "usage_limit_reached"`, or
 - a result with `api_error: "usage_limit_reached"`.
 
-Other 429 / overload errors are not usage limits.
+A `rate_limit_event` with `status: "rejected"` is **not** a limit by itself (extra usage may still serve the requests, see `isUsingOverage`); it only supplies the reset time (the latest rejected window) for the limit message that follows. `allowed` / `allowed_warning` events and other 429 / overload errors are not usage limits.
 
-Reset time: the structured `resetsAt` (epoch seconds; the latest of all rejected windows). Otherwise parsed from the text printed by the Claude CLI: `resets 3pm (UTC)`, `resets 3:30pm (America/New_York)`, `resets Dec 9, 3pm (UTC)`, `resets Jan 5, 2027, 9:15am (UTC)`, `resets Aug 8`, `resets in 2h 5m`, `resets at 15:00 UTC`. A time without a date means the next such time. Nothing parseable: assume 30 minutes.
+Reset time: the structured `resetsAt` (epoch seconds). Otherwise parsed from the text printed by the Claude CLI: `resets 3pm (UTC)`, `resets 3:30pm (America/New_York)`, `resets Dec 9, 3pm (UTC)`, `resets Dec 9 at 3pm`, `resets Jan 5, 2027, 9:15am (UTC)`, `resets Aug 8`, `resets in 2h 5m`, `resets at 15:00 UTC`. A time without a date means the next such time, except that a time only a few minutes in the past means "now". Nothing parseable: assume 30 minutes. In every case the runner is unavailable for at least 5 minutes.
 
-Gemini / `agy`: no real limit sample exists yet. The patterns live in one list, `GEMINI_LIMIT_PATTERNS` in `packages/edge-worker/src/failover/limitDetection.ts` (`429`, `RESOURCE_EXHAUSTED`, `quota`, `rate limit`). A reset time or duration in the text is used when present, otherwise 30 minutes. **Every failed Gemini session logs its raw error text at warn level** (`Gemini session … failed: …`) so the real wording can be added to the list.
+Gemini / `agy`: nobody has seen the real limit message, so the match is deliberately broad: **any 429 or quota error of the runner is a limit** (`429`, `RESOURCE_EXHAUSTED`, `quota`, `rate limit` in `GEMINI_LIMIT_PATTERNS`, `packages/edge-worker/src/failover/limitDetection.ts`). It is matched only against the runner's own failure (an error result and its error text), never against assistant text or tool output, and never on a session whose stop was requested (stopping the process makes it print its last error lines). The raw failure text is **always logged at warn level** (`Gemini session … failed: …`) so the real wording can be added to the list. A reset time or duration in the text is used when present. Otherwise the retry backs off: 5, 10, 20, 40, then 60 minutes at most; a Gemini run that ends without a limit resets the backoff; the backoff is kept across a restart. A broad match can mistake an unrelated error that mentions 429 or quota for a limit; the cost is a retry delay, not lost work.
 
 ## Operator test hook
 

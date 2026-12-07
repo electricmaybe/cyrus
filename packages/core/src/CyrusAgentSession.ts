@@ -111,6 +111,8 @@ export interface CyrusAgentSession {
 		 * first hit a usage limit. The session stays on `to` for the rest of its
 		 * life (see RunnerConfigBuilder).
 		 */
+		/** Latest user prompt of the session (bounded); restated in a handoff. */
+		lastTurnPrompt?: string;
 		runnerHandoff?: {
 			from: "claude" | "gemini";
 			to: "claude" | "gemini";

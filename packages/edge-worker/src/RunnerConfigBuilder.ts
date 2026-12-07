@@ -56,6 +56,8 @@ export interface IChatToolResolver {
  */
 export interface IRunnerSelector {
 	getDefaultRunner(): RunnerType;
+	/** Default for a new chat session; respects a Claude usage limit. */
+	getRunnerForNewChatSession?(): RunnerType;
 	determineRunnerSelection(
 		labels: string[],
 		issueDescription?: string,
@@ -312,7 +314,9 @@ export class RunnerConfigBuilder {
 
 		input.logger.debug("Chat session allowed tools:", allowedTools);
 		const runnerType =
-			input.runnerType ?? this.runnerSelector.getDefaultRunner();
+			input.runnerType ??
+			this.runnerSelector.getRunnerForNewChatSession?.() ??
+			this.runnerSelector.getDefaultRunner();
 
 		// Shared auto-memory across all chat threads on this platform. Lives
 		// under cyrusHome (not the per-thread workspace) so memory built up in

@@ -57,6 +57,17 @@ export class RunnerSelectionService {
 	}
 
 	/**
+	 * Runner for a brand-new chat session (Slack / Zulip): the default runner,
+	 * except that a default of Claude becomes Gemini while Claude is limited.
+	 */
+	public getRunnerForNewChatSession(): RunnerType {
+		const runner = this.getDefaultRunner();
+		return runner === "claude" && this.isClaudeFailoverActive()
+			? "gemini"
+			: runner;
+	}
+
+	/**
 	 * Determine the default runner type.
 	 *
 	 * Priority:

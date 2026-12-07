@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ILogger } from "cyrus-core";
-import type { LimitRunner } from "./limitDetection.js";
+import { type LimitRunner, MIN_UNAVAILABLE_MS } from "./limitDetection.js";
 
 export const AVAILABILITY_FILE_NAME = "runner-availability.json";
 
@@ -36,6 +36,8 @@ export interface WaitingWork {
 	requiredRunner?: LimitRunner;
 	/** True once the "both limited / waiting" note was posted. */
 	noted: boolean;
+	/** True for a session queued for a runner slot (not stopped by a limit). */
+	slotQueued?: boolean;
 	createdAt: string;
 	payload: Record<string, unknown>;
 }
@@ -44,7 +46,14 @@ export interface AvailabilityState {
 	version: 1;
 	unavailable: Partial<Record<LimitRunner, RunnerUnavailability>>;
 	waiting: WaitingWork[];
+	/** Consecutive limits of a runner whose reset time could not be read. */
+	backoff?: Partial<Record<LimitRunner, { failures: number }>>;
+	/** Sessions that already got the note for their current wait. */
+	notedSessions?: string[];
 }
+
+/** Retry delays when a limit carries no reset time (minutes), then the last repeats. */
+export const BACKOFF_MINUTES = [5, 10, 20, 40, 60];
 
 const EMPTY = (): AvailabilityState => ({
 	version: 1,
@@ -76,6 +85,22 @@ export class RunnerAvailabilityStore {
 	private marginMs: number;
 	private cache: { stamp: string; state: AvailabilityState } | null = null;
 	private lastBrokenStamp: string | null = null;
+	/**
+	 * The waiting list. Memory is the source of truth: the file's `waiting`
+	 * array is only read once (to re-arm after a restart) and is written back
+	 * on every change. Deleting or breaking the file by hand therefore cannot
+	 * drop parked work, and the next write restores it.
+	 */
+	private waiting: WaitingWork[] = [];
+	private backoff: Partial<Record<LimitRunner, { failures: number }>> = {};
+	private notedSessions = new Set<string>();
+	private waitingLoaded = false;
+	/**
+	 * Limits recorded while the file could not be written. They keep applying
+	 * from memory so a failing disk cannot send a session back to a runner that
+	 * just reported its limit.
+	 */
+	private unflushed: Partial<Record<LimitRunner, RunnerUnavailability>> = {};
 
 	constructor(options: RunnerAvailabilityStoreOptions) {
 		this.filePath = join(options.cyrusHome, AVAILABILITY_FILE_NAME);
@@ -103,15 +128,54 @@ export class RunnerAvailabilityStore {
 
 	/** Current state, re-read from disk when the file changed. */
 	read(): AvailabilityState {
+		const file = this.readFile();
+		const unavailable = { ...file.unavailable };
+		for (const runner of ["claude", "gemini"] as const) {
+			const pending = this.unflushed[runner];
+			if (!pending) continue;
+			const onDisk = unavailable[runner];
+			if (!onDisk || Date.parse(pending.until) > Date.parse(onDisk.until)) {
+				unavailable[runner] = pending;
+			}
+		}
+		return {
+			version: 1,
+			unavailable,
+			waiting: [...this.waiting],
+			backoff: this.backoff,
+			notedSessions: [...this.notedSessions],
+		};
+	}
+
+	private hasMemoryState(): boolean {
+		return (
+			this.waiting.length > 0 ||
+			this.notedSessions.size > 0 ||
+			Object.values(this.backoff).some((b) => (b?.failures ?? 0) > 0)
+		);
+	}
+
+	private readFile(): AvailabilityState {
 		const stamp = this.stamp();
 		if (stamp === null) {
 			this.cache = null;
+			this.waitingLoaded = true;
+			if (this.hasMemoryState()) {
+				// The file was deleted while work is parked: put the work back.
+				this.flush({ ...this.unflushed });
+			}
 			return EMPTY();
 		}
 		if (this.cache && this.cache.stamp === stamp) return this.cache.state;
 		try {
 			const raw = JSON.parse(readFileSync(this.filePath, "utf8"));
 			const state = this.normalize(raw);
+			if (!this.waitingLoaded) {
+				this.waiting = state.waiting;
+				this.backoff = state.backoff ?? {};
+				this.notedSessions = new Set(state.notedSessions ?? []);
+				this.waitingLoaded = true;
+			}
 			this.cache = { stamp, state };
 			this.lastBrokenStamp = null;
 			return state;
@@ -119,7 +183,7 @@ export class RunnerAvailabilityStore {
 			if (this.lastBrokenStamp !== stamp) {
 				this.lastBrokenStamp = stamp;
 				this.logger.warn(
-					`Runner availability file ${this.filePath} is unreadable; treating all runners as available: ${
+					`Runner availability file ${this.filePath} is unreadable; treating all runners as available (parked work is kept in memory and restored on the next write): ${
 						error instanceof Error ? error.message : String(error)
 					}`,
 				);
@@ -147,6 +211,22 @@ export class RunnerAvailabilityStore {
 				}
 			}
 		}
+		if (obj.backoff && typeof obj.backoff === "object") {
+			state.backoff = {};
+			for (const runner of ["claude", "gemini"] as const) {
+				const b = (obj.backoff as Record<string, { failures?: unknown }>)[
+					runner
+				];
+				if (b && typeof b.failures === "number" && b.failures > 0) {
+					state.backoff[runner] = { failures: Math.floor(b.failures) };
+				}
+			}
+		}
+		if (Array.isArray(obj.notedSessions)) {
+			state.notedSessions = obj.notedSessions.filter(
+				(x): x is string => typeof x === "string",
+			);
+		}
 		if (Array.isArray(obj.waiting)) {
 			for (const w of obj.waiting) {
 				if (
@@ -164,10 +244,14 @@ export class RunnerAvailabilityStore {
 		return state;
 	}
 
-	private write(state: AvailabilityState): void {
-		mkdirSync(dirname(this.filePath), { recursive: true });
+	/**
+	 * Write the state atomically. Never throws: a failure is logged and the
+	 * caller carries on from memory (returns false).
+	 */
+	private persist(state: AvailabilityState): boolean {
 		const tmp = `${this.filePath}.${process.pid}.tmp`;
 		try {
+			mkdirSync(dirname(this.filePath), { recursive: true });
 			writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, "utf8");
 			renameSync(tmp, this.filePath);
 		} catch (error) {
@@ -176,9 +260,29 @@ export class RunnerAvailabilityStore {
 			} catch {
 				// best effort
 			}
-			throw error;
+			this.logger.error(
+				`Could not write runner availability file ${this.filePath}; continuing from memory:`,
+				error,
+			);
+			return false;
 		}
-		this.cache = this.stamp() ? { stamp: this.stamp() as string, state } : null;
+		const stamp = this.stamp();
+		this.cache = stamp ? { stamp, state } : null;
+		this.lastBrokenStamp = null;
+		return true;
+	}
+
+	/** Write the current memory state (file `unavailable` + waiting list). */
+	private flush(unavailable: AvailabilityState["unavailable"]): boolean {
+		const ok = this.persist({
+			version: 1,
+			unavailable,
+			waiting: [...this.waiting],
+			backoff: this.backoff,
+			notedSessions: [...this.notedSessions],
+		});
+		if (ok) this.unflushed = {};
+		return ok;
 	}
 
 	/** Epoch ms from which `runner` counts as available again, if limited. */
@@ -194,9 +298,11 @@ export class RunnerAvailabilityStore {
 	}
 
 	/**
-	 * Record that `runner` is unavailable until `until`. When the runner is
-	 * already recorded as limited, the later time wins (it is unavailable until
-	 * the latest of its windows).
+	 * Record that `runner` is unavailable until `until` (but at least
+	 * {@link MIN_UNAVAILABLE_MS} from now, so a reset time already in the past
+	 * cannot cause an immediate retry loop). When the runner is already
+	 * recorded as limited, the later time wins. Never throws: when the file
+	 * cannot be written the limit still applies from memory.
 	 */
 	markUnavailable(
 		runner: LimitRunner,
@@ -205,7 +311,7 @@ export class RunnerAvailabilityStore {
 	): RunnerUnavailability {
 		const state = this.read();
 		const existing = state.unavailable[runner];
-		let untilMs = until.getTime();
+		let untilMs = Math.max(until.getTime(), this.now() + MIN_UNAVAILABLE_MS);
 		if (existing) {
 			const existingMs = Date.parse(existing.until);
 			if (existingMs + this.marginMs > this.now() && existingMs > untilMs) {
@@ -218,41 +324,74 @@ export class RunnerAvailabilityStore {
 			limitName: info.limitName,
 			recordedAt: new Date(this.now()).toISOString(),
 		};
-		this.write({
-			...state,
-			unavailable: { ...state.unavailable, [runner]: entry },
-		});
+		const unavailable = { ...state.unavailable, [runner]: entry };
+		if (!this.flush(unavailable)) this.unflushed[runner] = entry;
 		return entry;
 	}
 
 	listWaiting(): WaitingWork[] {
-		return [...this.read().waiting];
+		this.readFile(); // loads the list after a restart
+		return [...this.waiting];
 	}
 
 	addWaiting(work: WaitingWork): void {
-		const state = this.read();
-		const waiting = state.waiting.filter((w) => w.id !== work.id);
-		waiting.push(work);
-		this.write({ ...state, waiting });
-	}
-
-	updateWaiting(id: string, patch: Partial<WaitingWork>): void {
-		const state = this.read();
-		this.write({
-			...state,
-			waiting: state.waiting.map((w) => (w.id === id ? { ...w, ...patch } : w)),
-		});
+		this.readFile();
+		// Replace in place so the stored order (the order work was queued in) holds.
+		this.waiting = this.waiting.some((w) => w.id === work.id)
+			? this.waiting.map((w) => (w.id === work.id ? work : w))
+			: [...this.waiting, work];
+		this.flush(this.read().unavailable);
 	}
 
 	/** Remove waiting work matching the predicate; returns what was removed. */
 	removeWaiting(predicate: (work: WaitingWork) => boolean): WaitingWork[] {
-		const state = this.read();
-		const removed = state.waiting.filter(predicate);
+		this.readFile();
+		const removed = this.waiting.filter(predicate);
 		if (removed.length === 0) return [];
-		this.write({
-			...state,
-			waiting: state.waiting.filter((w) => !predicate(w)),
-		});
+		this.waiting = this.waiting.filter((w) => !predicate(w));
+		this.flush(this.read().unavailable);
 		return removed;
+	}
+
+	/**
+	 * Delay for the next retry of a runner whose limit carried no reset time:
+	 * 5, 10, 20, 40, then 60 minutes at most. Counts one more failure.
+	 */
+	nextBackoffMs(runner: LimitRunner): number {
+		this.readFile();
+		const failures = this.backoff[runner]?.failures ?? 0;
+		const minutes =
+			BACKOFF_MINUTES[Math.min(failures, BACKOFF_MINUTES.length - 1)] ?? 60;
+		this.backoff = { ...this.backoff, [runner]: { failures: failures + 1 } };
+		this.flush(this.read().unavailable);
+		return minutes * 60_000;
+	}
+
+	/** A run of `runner` ended without a limit: the next one starts at 5 minutes. */
+	resetBackoff(runner: LimitRunner): void {
+		this.readFile();
+		if ((this.backoff[runner]?.failures ?? 0) === 0) return;
+		const { [runner]: _gone, ...rest } = this.backoff;
+		this.backoff = rest;
+		this.flush(this.read().unavailable);
+	}
+
+	backoffFailures(runner: LimitRunner): number {
+		this.readFile();
+		return this.backoff[runner]?.failures ?? 0;
+	}
+
+	/** Whether the session already got the note for its current wait. */
+	hasNoted(sessionId: string): boolean {
+		this.readFile();
+		return this.notedSessions.has(sessionId);
+	}
+
+	setNoted(sessionId: string, noted: boolean): void {
+		this.readFile();
+		if (this.notedSessions.has(sessionId) === noted) return;
+		if (noted) this.notedSessions.add(sessionId);
+		else this.notedSessions.delete(sessionId);
+		this.flush(this.read().unavailable);
 	}
 }

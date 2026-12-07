@@ -11,7 +11,7 @@ export type ResetSource = "structured" | "text" | "duration" | "default";
 export interface UsageLimitSignal {
 	runner: LimitRunner;
 	/** Which kind of message produced the signal. */
-	kind: "rate_limit_event" | "assistant_message" | "result" | "gemini_error";
+	kind: "assistant_message" | "result" | "gemini_error";
 	/** Human readable limit name, e.g. "5-hour limit". */
 	limitName: string;
 	/** Instant until which the runner is unavailable. */
@@ -20,6 +20,13 @@ export interface UsageLimitSignal {
 	/** Raw text (limit message / error) for logs. */
 	rawText?: string;
 }
+
+/**
+ * A detected limit makes the runner unavailable for at least this long, so a
+ * reset time that is already past (or about to be) cannot make a session bounce
+ * between stop, resume and limit again without pause.
+ */
+export const MIN_UNAVAILABLE_MS = 5 * 60 * 1000;
 
 /** Assumed unavailability when no reset time can be determined. */
 export const DEFAULT_LIMIT_DURATION_MS = 30 * 60 * 1000;
@@ -125,6 +132,12 @@ function zonedToEpoch(
  *   "resets at 15:00 UTC"            24h clock (tolerated)
  * A time without a date means the next such time.
  */
+/**
+ * A parsed time this far in the past (or less) means "now", not "the next
+ * such time": the reset just happened or the clock is slightly off.
+ */
+export const PAST_RESET_GRACE_MS = 5 * 60 * 1000;
+
 export function parseResetTimeFromText(text: string, now: Date): Date | null {
 	if (!text) return null;
 
@@ -132,7 +145,7 @@ export function parseResetTimeFromText(text: string, now: Date): Date | null {
 	if (relative !== null) return new Date(now.getTime() + relative);
 
 	const re =
-		/resets?\s+(?:at\s+)?(?:(?<mon>[A-Za-z]{3,9})\.?\s+(?<day>\d{1,2})(?:,?\s*(?<year>\d{4}))?(?:,?\s+(?<h1>\d{1,2})(?::(?<m1>\d{2}))?\s*(?<ap1>[ap]m))?|(?<h2>\d{1,2})(?::(?<m2>\d{2}))?\s*(?<ap2>[ap]m)|(?<h3>\d{1,2}):(?<m3>\d{2}))(?:\s*\((?<tz1>[^)]+)\)|\s+(?<tz2>UTC|GMT))?/i;
+		/resets?\s+(?:at\s+)?(?:(?<mon>[A-Za-z]{3,9})\.?\s+(?<day>\d{1,2})(?:,?\s*(?<year>\d{4}))?(?:,?\s+(?:at\s+)?(?<h1>\d{1,2})(?::(?<m1>\d{2}))?\s*(?<ap1>[ap]m))?|(?<h2>\d{1,2})(?::(?<m2>\d{2}))?\s*(?<ap2>[ap]m)|(?<h3>\d{1,2}):(?<m3>\d{2}))(?:\s*\((?<tz1>[^)]+)\)|\s+(?<tz2>UTC|GMT))?/i;
 	const m = re.exec(text);
 	if (!m?.groups) return null;
 	const g = m.groups;
@@ -161,7 +174,10 @@ export function parseResetTimeFromText(text: string, now: Date): Date | null {
 		}
 		let t = zonedToEpoch(nowParts.year, month, day, hour, minute, tz);
 		if (t <= now.getTime()) {
-			t = zonedToEpoch(nowParts.year + 1, month, day, hour, minute, tz);
+			t =
+				now.getTime() - t <= PAST_RESET_GRACE_MS
+					? now.getTime()
+					: zonedToEpoch(nowParts.year + 1, month, day, hour, minute, tz);
 		}
 		return new Date(t);
 	}
@@ -178,14 +194,17 @@ export function parseResetTimeFromText(text: string, now: Date): Date | null {
 		tz,
 	);
 	if (t <= now.getTime()) {
-		t = zonedToEpoch(
-			nowParts.year,
-			nowParts.month,
-			nowParts.day + 1,
-			hour,
-			minute,
-			tz,
-		);
+		t =
+			now.getTime() - t <= PAST_RESET_GRACE_MS
+				? now.getTime()
+				: zonedToEpoch(
+						nowParts.year,
+						nowParts.month,
+						nowParts.day + 1,
+						hour,
+						minute,
+						tz,
+					);
 	}
 	return new Date(t);
 }
@@ -267,58 +286,77 @@ function resolveReset(
 	};
 }
 
+/** Reset information carried by a rejected `rate_limit_event`. */
+export interface RejectedWindowHint {
+	/** Latest reset (epoch seconds) of the rejected windows. */
+	resetsAt?: number;
+	limitName?: string;
+}
+
+/**
+ * Read the reset time out of a `rate_limit_event` with `status: "rejected"`.
+ *
+ * Such an event is NOT a usage limit by itself: `rate_limit_info` also carries
+ * `isUsingOverage` / `overageStatus`, and a rejected window may still be served
+ * by extra usage. It only supplies the reset time for the limit message that
+ * follows when the request really fails.
+ */
+export function rejectedWindowHint(
+	message: unknown,
+): RejectedWindowHint | null {
+	const msg = asRecord(message);
+	if (!msg || msg.type !== "rate_limit_event") return null;
+	const info = asRecord(msg.rate_limit_info);
+	if (!info || info.status !== "rejected") return null;
+	let latest = 0;
+	const rejectedTypes: string[] = [];
+	const windows = asRecord(info.unifiedWindows);
+	if (windows) {
+		for (const [name, w] of Object.entries(windows)) {
+			const win = asRecord(w);
+			if (win?.status === "rejected") {
+				rejectedTypes.push(name);
+				if (typeof win.resetsAt === "number") {
+					latest = Math.max(latest, win.resetsAt);
+				}
+			}
+		}
+	}
+	if (typeof info.resetsAt === "number") {
+		latest = Math.max(latest, info.resetsAt);
+	}
+	const type =
+		(typeof info.rateLimitType === "string" && info.rateLimitType) ||
+		rejectedTypes[0];
+	return {
+		resetsAt: latest > 0 ? latest : undefined,
+		limitName: limitNameFromType(type),
+	};
+}
+
 /**
  * Detect a Claude usage limit in one SDK message.
  *
  * Triggers (and only these):
- *  - `rate_limit_event` with `rate_limit_info.status === "rejected"`
  *  - assistant message with `error === "rate_limit"` and
  *    `api_error === "usage_limit_reached"`
  *  - result with `api_error === "usage_limit_reached"`
- * `allowed` / `allowed_warning` events and short-lived 429/overload errors
- * (any other `api_error`) are not usage limits. `subtype` is never consulted:
- * a limit result has `subtype: "success"` together with `is_error: true`.
+ * A rejected `rate_limit_event` is not a trigger (see
+ * {@link rejectedWindowHint}); `allowed` / `allowed_warning` events and
+ * short-lived 429/overload errors (any other `api_error`) are not usage limits
+ * either. `subtype` is never consulted: a limit result has `subtype:
+ * "success"` together with `is_error: true`.
+ *
+ * `hint` is the reset information of an earlier rejected event of the same
+ * run; the latest reset known wins.
  */
 export function detectClaudeUsageLimit(
 	message: unknown,
 	now: Date,
+	hint?: RejectedWindowHint | null,
 ): UsageLimitSignal | null {
 	const msg = asRecord(message);
 	if (!msg) return null;
-
-	if (msg.type === "rate_limit_event") {
-		const info = asRecord(msg.rate_limit_info);
-		if (!info || info.status !== "rejected") return null;
-		// Several windows may be rejected; Claude is unavailable until the latest.
-		let latest = 0;
-		const rejectedTypes: string[] = [];
-		const windows = asRecord(info.unifiedWindows);
-		if (windows) {
-			for (const [name, w] of Object.entries(windows)) {
-				const win = asRecord(w);
-				if (win?.status === "rejected") {
-					rejectedTypes.push(name);
-					if (typeof win.resetsAt === "number") {
-						latest = Math.max(latest, win.resetsAt);
-					}
-				}
-			}
-		}
-		if (typeof info.resetsAt === "number") {
-			latest = Math.max(latest, info.resetsAt);
-		}
-		const type =
-			(typeof info.rateLimitType === "string" && info.rateLimitType) ||
-			rejectedTypes[0];
-		const { resetAt, resetSource } = resolveReset(latest, "", now);
-		return {
-			runner: "claude",
-			kind: "rate_limit_event",
-			limitName: limitNameFromType(type) ?? "usage limit",
-			resetAt,
-			resetSource,
-		};
-	}
 
 	if (
 		msg.type === "assistant" &&
@@ -327,8 +365,10 @@ export function detectClaudeUsageLimit(
 	) {
 		const text = textOfAssistant(msg);
 		const info = asRecord(asRecord(msg.api_error_params)?.rate_limit_info);
-		const structured =
-			typeof info?.resetsAt === "number" ? info.resetsAt : undefined;
+		const structured = laterOf(
+			typeof info?.resetsAt === "number" ? info.resetsAt : undefined,
+			hint?.resetsAt,
+		);
 		const { resetAt, resetSource } = resolveReset(structured, text, now);
 		return {
 			runner: "claude",
@@ -336,6 +376,7 @@ export function detectClaudeUsageLimit(
 			limitName:
 				limitNameFromText(text) ??
 				limitNameFromType(info?.rateLimitType) ??
+				hint?.limitName ??
 				"usage limit",
 			resetAt,
 			resetSource,
@@ -350,11 +391,11 @@ export function detectClaudeUsageLimit(
 				: Array.isArray(msg.errors)
 					? msg.errors.join("\n")
 					: "";
-		const { resetAt, resetSource } = resolveReset(undefined, text, now);
+		const { resetAt, resetSource } = resolveReset(hint?.resetsAt, text, now);
 		return {
 			runner: "claude",
 			kind: "result",
-			limitName: limitNameFromText(text) ?? "usage limit",
+			limitName: limitNameFromText(text) ?? hint?.limitName ?? "usage limit",
 			resetAt,
 			resetSource,
 			rawText: text,
@@ -364,14 +405,23 @@ export function detectClaudeUsageLimit(
 	return null;
 }
 
+function laterOf(a?: number, b?: number): number | undefined {
+	if (a === undefined) return b;
+	if (b === undefined) return a;
+	return Math.max(a, b);
+}
+
 // ---------------------------------------------------------------------------
 // Gemini / agy
 // ---------------------------------------------------------------------------
 
 /**
- * Patterns that mark a Gemini / agy error as a usage or quota limit. No real
- * sample exists yet, so keep this list small and easy to extend: add the real
- * wording here once it shows up in the warn log.
+ * Patterns that mark a Gemini / agy error as a usage or quota limit. The real
+ * wording of an agy limit has not been seen, so the patterns are deliberately
+ * broad: any 429 or quota error of the runner counts. They are only ever
+ * matched against the runner's own failure (the error result and its error
+ * text, see {@link geminiFailureText}), never against assistant text or tool
+ * output. Add the real wording here once it shows up in the warn log.
  */
 export const GEMINI_LIMIT_PATTERNS: RegExp[] = [
 	/\b429\b/,

@@ -5,6 +5,7 @@ import {
 	detectGeminiUsageLimit,
 	geminiFailureText,
 	parseResetTimeFromText,
+	rejectedWindowHint,
 } from "../../src/failover/limitDetection.js";
 
 // Real messages from the production log of 7 Dec 2026, 14:22 UTC (EM-4376).
@@ -80,14 +81,19 @@ const NOW = new Date("2026-12-07T14:22:55.174Z");
 const RESET = new Date(1796655600 * 1000); // 2026-12-07T15:00:00Z
 
 describe("detectClaudeUsageLimit", () => {
-	it("detects a rejected rate_limit_event with its structured reset", () => {
-		const signal = detectClaudeUsageLimit(RATE_LIMIT_EVENT_REJECTED, NOW);
-		expect(signal).toMatchObject({
-			runner: "claude",
-			kind: "rate_limit_event",
+	it("a rejected rate_limit_event is not a limit by itself, it only supplies the reset", () => {
+		expect(detectClaudeUsageLimit(RATE_LIMIT_EVENT_REJECTED, NOW)).toBeNull();
+		expect(rejectedWindowHint(RATE_LIMIT_EVENT_REJECTED)).toEqual({
+			resetsAt: 1796655600,
 			limitName: "5-hour limit",
-			resetSource: "structured",
 		});
+		// A result without any reset text takes the reset from the hint.
+		const signal = detectClaudeUsageLimit(
+			{ ...RESULT_LIMIT, result: "limit reached" },
+			NOW,
+			rejectedWindowHint(RATE_LIMIT_EVENT_REJECTED),
+		);
+		expect(signal?.resetSource).toBe("structured");
 		expect(signal?.resetAt).toEqual(RESET);
 	});
 
@@ -145,24 +151,32 @@ describe("detectClaudeUsageLimit", () => {
 		).toBeNull();
 	});
 
-	it("uses the latest of several rejected windows", () => {
+	it("uses the latest of several rejected windows (via the hint)", () => {
 		const weekly = 1796983200;
-		const signal = detectClaudeUsageLimit(
-			{
-				type: "rate_limit_event",
-				rate_limit_info: {
-					status: "rejected",
-					resetsAt: 1796655600,
-					rateLimitType: "five_hour",
-					unifiedWindows: {
-						five_hour: { status: "rejected", resetsAt: 1796655600 },
-						seven_day: { status: "rejected", resetsAt: weekly },
-					},
+		const hint = rejectedWindowHint({
+			type: "rate_limit_event",
+			rate_limit_info: {
+				status: "rejected",
+				resetsAt: 1796655600,
+				rateLimitType: "five_hour",
+				unifiedWindows: {
+					five_hour: { status: "rejected", resetsAt: 1796655600 },
+					seven_day: { status: "rejected", resetsAt: weekly },
 				},
 			},
-			NOW,
-		);
+		});
+		expect(hint?.resetsAt).toBe(weekly);
+		const signal = detectClaudeUsageLimit(ASSISTANT_LIMIT, NOW, hint);
 		expect(signal?.resetAt).toEqual(new Date(weekly * 1000));
+	});
+
+	it("rejectedWindowHint ignores allowed events", () => {
+		expect(
+			rejectedWindowHint({
+				type: "rate_limit_event",
+				rate_limit_info: { status: "allowed", resetsAt: 1 },
+			}),
+		).toBeNull();
 	});
 
 	it("falls back to 30 minutes when nothing can be parsed", () => {
@@ -258,6 +272,31 @@ describe("parseResetTimeFromText", () => {
 		).toEqual(at("2026-12-07T15:00:00Z"));
 	});
 
+	it("a time only minutes in the past means now, not the next day", () => {
+		expect(
+			parseResetTimeFromText("resets 3pm (UTC)", at("2026-12-07T15:03:00Z")),
+		).toEqual(at("2026-12-07T15:03:00Z"));
+		expect(
+			parseResetTimeFromText(
+				"resets Dec 7, 3pm (UTC)",
+				at("2026-12-07T15:03:00Z"),
+			),
+		).toEqual(at("2026-12-07T15:03:00Z"));
+		// A longer-ago time still means the next such time.
+		expect(
+			parseResetTimeFromText("resets 3pm (UTC)", at("2026-12-07T15:30:00Z")),
+		).toEqual(at("2026-12-08T15:00:00Z"));
+	});
+
+	it("date with 'at' before the time", () => {
+		expect(
+			parseResetTimeFromText(
+				"You've hit your weekly limit · resets Dec 9 at 3pm (UTC)",
+				at("2026-12-07T10:00:00Z"),
+			),
+		).toEqual(at("2026-12-09T15:00:00Z"));
+	});
+
 	it("returns null for unparseable text", () => {
 		expect(parseResetTimeFromText("no reset info here", NOW)).toBeNull();
 		expect(parseResetTimeFromText("", NOW)).toBeNull();
@@ -271,6 +310,15 @@ describe("detectGeminiUsageLimit", () => {
 		"You have exhausted your daily quota",
 		"rate limit exceeded",
 	])("detects %s", (text) => {
+		expect(detectGeminiUsageLimit(text, NOW)?.runner).toBe("gemini");
+	});
+
+	it.each([
+		"429",
+		"Antigravity CLI exited with code 1: 429",
+		"quota",
+		"something about the quota",
+	])("treats the bare error %s as a limit (the real wording is unknown)", (text) => {
 		expect(detectGeminiUsageLimit(text, NOW)?.runner).toBe("gemini");
 	});
 
@@ -314,5 +362,18 @@ describe("detectGeminiUsageLimit", () => {
 			geminiFailureText({ type: "result", is_error: false }),
 		).toBeUndefined();
 		expect(geminiFailureText({ type: "assistant" })).toBeUndefined();
+		// Assistant text and tool output are never the runner's failure.
+		expect(
+			geminiFailureText({
+				type: "assistant",
+				message: { content: [{ type: "text", text: "429 quota" }] },
+			}),
+		).toBeUndefined();
+		expect(
+			geminiFailureText({
+				type: "user",
+				message: { content: [{ type: "tool_result", content: "429" }] },
+			}),
+		).toBeUndefined();
 	});
 });

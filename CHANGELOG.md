@@ -10,7 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Cyrus now keeps working when the Claude subscription hits its usage limit. The limited session continues on Gemini in the same Linear session and worktree, new sessions start on Gemini, and everything returns to Claude after the reset, with no redeploy. If Gemini is limited too, the work waits and starts automatically at the earlier reset. Set `CYRUS_RUNNER_FAILOVER=off` to disable. See `docs/RUNNER_FAILOVER.md`.
+- Cyrus now keeps working when the Claude subscription hits its usage limit. The limited session continues on Gemini in the same Linear session and worktree, new sessions start on Gemini, and everything returns to Claude after the reset, with no redeploy. If Gemini is limited too, the work waits and starts automatically at the earlier reset. Sessions queued for a runner slot, or parked by a limit, are stored and start again after a restart. New optional `CYRUS_CLAUDE_MAX_CONCURRENCY` caps parallel Claude sessions (unset: no cap). Set `CYRUS_RUNNER_FAILOVER=off` to disable. See `docs/RUNNER_FAILOVER.md`. ([#2](https://github.com/electricmaybe/cyrus/pull/2))
 
 ## [0.2.86] - 2026-11-25
 

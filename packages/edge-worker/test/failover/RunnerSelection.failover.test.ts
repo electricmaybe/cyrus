@@ -171,4 +171,29 @@ describe("RunnerConfigBuilder pin after a handoff", () => {
 		expect(runnerType).toBe("gemini");
 		expect(config.model).toBe("gemini-4-neon");
 	});
+
+	const chatInput = (runnerType?: "claude" | "gemini") =>
+		({
+			workspacePath: "/tmp/chat-ws",
+			systemPrompt: "x",
+			sessionId: "c1",
+			cyrusHome: "/tmp/home",
+			platformName: "slack",
+			logger,
+			runnerType,
+			onMessage: () => {},
+			onError: () => {},
+		}) as never;
+
+	it("a new chat session goes to Gemini while Claude is limited and to Claude otherwise; a resumed one keeps its runner", () => {
+		const s = new RunnerSelectionService({} as EdgeWorkerConfig);
+		let limited = true;
+		s.setAvailabilityProvider({ isClaudeUnavailable: () => limited });
+		expect(builder(s).buildChatConfig(chatInput()).runnerType).toBe("gemini");
+		expect(builder(s).buildChatConfig(chatInput("claude")).runnerType).toBe(
+			"claude",
+		);
+		limited = false;
+		expect(builder(s).buildChatConfig(chatInput()).runnerType).toBe("claude");
+	});
 });

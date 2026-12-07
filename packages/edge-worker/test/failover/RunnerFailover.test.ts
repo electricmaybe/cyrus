@@ -218,6 +218,8 @@ describe("RunnerFailover", () => {
 		};
 		host = {
 			getSessionInfo: vi.fn(() => sessionInfo),
+			isStopRequested: vi.fn(() => false),
+			endHandoff: vi.fn(),
 			suspendSession: vi.fn(async () => {}),
 			resumeAfterLimit: vi.fn(async () => {}),
 			startWaiting: vi.fn(async () => {}),
@@ -242,10 +244,6 @@ describe("RunnerFailover", () => {
 			const origin: RunnerOrigin = { runnerType: "claude", superseded: false };
 			const verdicts: string[] = [];
 			for (const message of claudeLimitMessages()) {
-				if (origin.superseded) {
-					verdicts.push("dropped-by-caller");
-					continue;
-				}
 				verdicts.push(
 					await failover.inspectMessage({
 						sessionId: "s1",
@@ -255,12 +253,9 @@ describe("RunnerFailover", () => {
 					}),
 				);
 			}
-			// First message triggers the handoff; the caller drops the rest.
-			expect(verdicts).toEqual([
-				"swallow",
-				"dropped-by-caller",
-				"dropped-by-caller",
-			]);
+			// The rejected event only carries the reset; the assistant message
+			// triggers the handoff; the guard drops what the replaced run still emits.
+			expect(verdicts).toEqual(["forward", "swallow", "swallow"]);
 			expect(origin.superseded).toBe(true);
 			expect(host.suspendSession).toHaveBeenCalledTimes(1);
 			expect(host.resumeAfterLimit).toHaveBeenCalledTimes(1);
@@ -270,6 +265,7 @@ describe("RunnerFailover", () => {
 			expect(store.read().unavailable.claude?.until).toBe(
 				new Date(RESET_SEC * 1000).toISOString(),
 			);
+			expect(host.endHandoff).toHaveBeenCalledWith("s1");
 		});
 
 		it("also hands over when only the result carries the limit", async () => {
@@ -317,7 +313,7 @@ describe("RunnerFailover", () => {
 			const verdict = await failover.inspectMessage({
 				sessionId: "gh1",
 				runner: "claude",
-				message: claudeLimitMessages()[0],
+				message: claudeLimitMessages()[1],
 				origin,
 			});
 			expect(verdict).toBe("forward");
@@ -334,7 +330,7 @@ describe("RunnerFailover", () => {
 				await failover.inspectMessage({
 					sessionId: "s1",
 					runner: "claude",
-					message: claudeLimitMessages()[0],
+					message: claudeLimitMessages()[1],
 					origin,
 				}),
 			).toBe("forward");
@@ -391,7 +387,7 @@ describe("RunnerFailover", () => {
 			await failover.inspectMessage({
 				sessionId: "s1",
 				runner: "claude",
-				message: claudeLimitMessages()[0],
+				message: claudeLimitMessages()[1],
 				origin,
 			});
 			expect(failover.isUnavailable("claude")).toBe(true);
@@ -441,6 +437,8 @@ describe("RunnerFailover", () => {
 			expect(host.startWaiting.mock.calls[0]?.[0]).toMatchObject({
 				sessionId: "s1",
 			});
+			expect(store.listWaiting()).toHaveLength(1); // until the runner has started
+			failover.markStarted("s1");
 			expect(store.listWaiting()).toHaveLength(0);
 		});
 
@@ -456,7 +454,7 @@ describe("RunnerFailover", () => {
 				});
 				await failover.waitFor(
 					{ kind: w.kind, sessionId: w.sessionId, payload: w.payload },
-					{ note },
+					{ note, fromWake: true },
 				);
 			});
 			await advance(10 * 60_000 + MARGIN);
@@ -465,12 +463,15 @@ describe("RunnerFailover", () => {
 			expect(host.postNote).toHaveBeenCalledTimes(1); // no second note
 			await advance(20 * 60_000 + MARGIN);
 			expect(host.startWaiting).toHaveBeenCalledTimes(2);
+			failover.markStarted("s1");
 			expect(store.listWaiting()).toHaveLength(0);
 		});
 
 		it("re-arms from the state file after a restart", async () => {
 			limitBoth();
-			await build().waitFor(work(), {});
+			const first = build();
+			await first.waitFor(work(), {});
+			first.dispose(); // the old process is gone
 			// New process: same files, new coordinator.
 			const restartedStore = new RunnerAvailabilityStore({
 				cyrusHome: home,
@@ -540,7 +541,7 @@ describe("RunnerFailover", () => {
 			await failover.inspectMessage({
 				sessionId: "s1",
 				runner: "claude",
-				message: claudeLimitMessages()[0],
+				message: claudeLimitMessages()[1],
 				origin,
 			});
 			expect(host.postError).toHaveBeenCalledWith(
@@ -558,6 +559,489 @@ describe("RunnerFailover", () => {
 				"s1",
 				expect.stringContaining("no worktree"),
 			);
+		});
+	});
+
+	describe("review fixes", () => {
+		const origin = (): RunnerOrigin => ({
+			runnerType: "claude",
+			superseded: false,
+		});
+		const inspect = (
+			failover: RunnerFailover,
+			message: unknown,
+			o: RunnerOrigin,
+			runner: "claude" | "gemini" = "claude",
+		) =>
+			failover.inspectMessage({ sessionId: "s1", runner, message, origin: o });
+		const waitWork = (over: Record<string, unknown> = {}) => ({
+			kind: "resume" as const,
+			sessionId: "s1",
+			issueId: "issue-1",
+			issueIdentifier: "EM-1",
+			payload: { promptBody: "first" },
+			...over,
+		});
+		const limitBoth = () => {
+			store.markUnavailable("claude", new Date(T0 + 30 * 60_000), {
+				reason: "t",
+			});
+			store.markUnavailable("gemini", new Date(T0 + 10 * 60_000), {
+				reason: "t",
+			});
+		};
+
+		// 1
+		it("a rejected rate_limit_event alone (extra usage still serving) starts no handoff and marks nothing", async () => {
+			const failover = build();
+			const o = origin();
+			const verdict = await inspect(
+				failover,
+				{
+					type: "rate_limit_event",
+					rate_limit_info: {
+						status: "rejected",
+						resetsAt: RESET_SEC,
+						rateLimitType: "five_hour",
+						isUsingOverage: true,
+						overageStatus: "allowed",
+					},
+				},
+				o,
+			);
+			expect(verdict).toBe("forward");
+			expect(o.superseded).toBe(false);
+			expect(store.isAvailable("claude")).toBe(true);
+			expect(host.suspendSession).not.toHaveBeenCalled();
+			expect(host.resumeAfterLimit).not.toHaveBeenCalled();
+		});
+
+		it("the rejected event only supplies the reset (latest rejected window) for the limit message that follows", async () => {
+			const failover = build();
+			const o = origin();
+			const weekly = RESET_SEC + 2 * 86400;
+			await inspect(
+				failover,
+				{
+					type: "rate_limit_event",
+					rate_limit_info: {
+						status: "rejected",
+						resetsAt: RESET_SEC,
+						unifiedWindows: {
+							five_hour: { status: "rejected", resetsAt: RESET_SEC },
+							seven_day: { status: "rejected", resetsAt: weekly },
+						},
+					},
+				},
+				o,
+			);
+			// The limit message itself names only the 5-hour reset.
+			await inspect(failover, claudeLimitMessages()[1], o);
+			expect(store.read().unavailable.claude?.until).toBe(
+				new Date(weekly * 1000).toISOString(),
+			);
+			expect(host.resumeAfterLimit).toHaveBeenCalledTimes(1);
+		});
+
+		// 2 (the stop flag is read from the host)
+		it("a stop request means no limit detection (Claude or Gemini)", async () => {
+			host.isStopRequested.mockReturnValue(true);
+			const failover = build();
+			expect(await inspect(failover, claudeLimitMessages()[1], origin())).toBe(
+				"forward",
+			);
+			expect(
+				await inspect(
+					failover,
+					{
+						type: "result",
+						is_error: true,
+						errors: ["Gemini CLI exited with code 1: 429 Too Many Requests"],
+					},
+					{ runnerType: "gemini", superseded: false },
+					"gemini",
+				),
+			).toBe("forward");
+			expect(store.isAvailable("claude")).toBe(true);
+			expect(store.isAvailable("gemini")).toBe(true);
+			expect(host.resumeAfterLimit).not.toHaveBeenCalled();
+		});
+
+		// 4
+		it("keeps one entry per session: prompts that arrive while it waits are kept, one runner starts", async () => {
+			limitBoth();
+			const failover = build();
+			await failover.waitFor(
+				waitWork({ kind: "start", payload: { agentSession: { id: "s1" } } }),
+				{ note: () => "waiting" },
+			);
+			await failover.waitFor(waitWork({ payload: { promptBody: "second" } }), {
+				note: () => "waiting",
+			});
+			expect(failover.appendFollowUp("s1", { promptBody: "third" })).toBe(true);
+			const waiting = store.listWaiting();
+			expect(waiting).toHaveLength(1);
+			expect(waiting[0]?.kind).toBe("start");
+			expect(waiting[0]?.payload.followUps).toEqual([
+				{
+					promptBody: "second",
+					attachmentManifest: undefined,
+					commentAuthor: undefined,
+					commentTimestamp: undefined,
+				},
+				{ promptBody: "third" },
+			]);
+			expect(host.postNote).toHaveBeenCalledTimes(1);
+
+			await advance(10 * 60_000 + MARGIN);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+		});
+
+		// 5a
+		it("keeps the work stored until the runner has really started (restart while it starts)", async () => {
+			limitBoth();
+			host.startWaiting.mockImplementation(() => new Promise(() => {})); // slot wait
+			const failover = build();
+			await failover.waitFor(waitWork(), {});
+			await advance(10 * 60_000 + MARGIN);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+			expect(store.listWaiting()).toHaveLength(1); // still stored
+			expect(failover.hasWaiting("s1")).toBe(false); // but not "parked" now
+
+			// A restart now finds it again.
+			const reopen = () =>
+				new RunnerAvailabilityStore({
+					cyrusHome: home,
+					logger,
+					now: () => clock,
+					marginMs: MARGIN,
+				});
+			expect(reopen().listWaiting()).toHaveLength(1);
+
+			// First message of the new run: really started, no longer stored.
+			failover.markStarted("s1");
+			expect(reopen().listWaiting()).toHaveLength(0);
+		});
+
+		// 5b
+		it("parked work survives deleting or breaking the state file", async () => {
+			limitBoth();
+			const failover = build();
+			await failover.waitFor(waitWork(), {});
+			const file = join(home, AVAILABILITY_FILE_NAME);
+
+			rmSync(file); // operator deletes the file to clear the limits
+			expect(store.isAvailable("claude")).toBe(true); // limits are gone
+			expect(store.listWaiting()).toHaveLength(1); // work is not
+			expect(existsSync(file)).toBe(true); // and written back
+			expect(JSON.parse(readFileSync(file, "utf8")).waiting).toHaveLength(1);
+
+			writeFileSync(file, "{broken edit");
+			expect(store.listWaiting()).toHaveLength(1);
+			await failover.waitFor(waitWork({ sessionId: "s2" }), {}); // next write
+			expect(JSON.parse(readFileSync(file, "utf8")).waiting).toHaveLength(2);
+		});
+
+		// 5c
+		it("notices a limit removed by hand and starts the parked work within a minute", async () => {
+			limitBoth();
+			const failover = build();
+			await failover.waitFor(waitWork(), {});
+			await advance(2 * 60_000);
+			expect(host.startWaiting).not.toHaveBeenCalled();
+			const file = join(home, AVAILABILITY_FILE_NAME);
+			const state = JSON.parse(readFileSync(file, "utf8"));
+			state.unavailable = {}; // the operator clears the limits
+			writeFileSync(file, JSON.stringify(state));
+			await advance(60_000);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+		});
+
+		// 6
+		it("a reset time already in the past still makes the runner unavailable for a minimum time", async () => {
+			const failover = build();
+			const o = origin();
+			await inspect(failover, claudeLimitMessages(RESET_SEC - 3600)[0], o);
+			await inspect(
+				failover,
+				{
+					...claudeLimitMessages()[1],
+					api_error_params: {
+						rate_limit_info: { resetsAt: RESET_SEC - 3600 },
+					},
+				},
+				o,
+			);
+			expect(failover.isUnavailable("claude")).toBe(true);
+			expect(Date.parse(store.read().unavailable.claude?.until ?? "")).toBe(
+				T0 + 5 * 60_000,
+			);
+		});
+
+		// 8
+		it("a state file that cannot be written does not stop the handoff; the limit holds from memory", async () => {
+			const blocker = join(home, "blocker");
+			writeFileSync(blocker, "x"); // a file where the directory should be
+			store = new RunnerAvailabilityStore({
+				cyrusHome: join(blocker, "sub"),
+				logger,
+				now: () => clock,
+				marginMs: MARGIN,
+			});
+			const failover = build();
+			const o = origin();
+			await inspect(failover, claudeLimitMessages()[1], o);
+			expect(host.resumeAfterLimit).toHaveBeenCalledTimes(1);
+			expect(o.superseded).toBe(true);
+			expect(failover.isUnavailable("claude")).toBe(true); // from memory
+			expect(logger.error).toHaveBeenCalled();
+		});
+
+		it("a throw while waking does not stop the timer", async () => {
+			limitBoth();
+			const failover = build();
+			await failover.waitFor(waitWork(), {});
+			const spy = vi.spyOn(store, "listWaiting").mockImplementationOnce(() => {
+				throw new Error("disk");
+			});
+			await advance(60_000);
+			spy.mockRestore();
+			await advance(12 * 60_000);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+		});
+
+		// 10
+		it("the note is scoped to one wait: a run that ends without a limit ends the wait, a later wait notes again", async () => {
+			limitBoth();
+			const failover = build();
+			await failover.waitFor(waitWork(), { note: () => "wait one" });
+			await advance(10 * 60_000 + MARGIN);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+			failover.markStarted("s1");
+			expect(store.listWaiting()).toHaveLength(0);
+
+			// The run hit the limit again and the work is parked again: same wait.
+			limitBoth();
+			await failover.waitFor(waitWork(), { note: () => "wait one again" });
+			expect(host.postNote).toHaveBeenCalledTimes(1);
+
+			// The work runs to the end without a limit: the wait is over.
+			failover.removeForSession("s1");
+			await inspect(
+				failover,
+				{ type: "result", subtype: "success", is_error: false },
+				origin(),
+			);
+			limitBoth();
+			await failover.waitFor(waitWork(), { note: () => "wait two" });
+			expect(host.postNote.mock.calls.map((c) => c[1])).toEqual([
+				"wait one",
+				"wait two",
+			]);
+		});
+
+		// A: the slot queue
+		it("stores a session queued for a slot in queue order, and a restart starts the slot queue and the limit-parked work once, in the stored order", async () => {
+			limitBoth();
+			const first = build();
+			first.journalQueuedStart({
+				kind: "start",
+				sessionId: "q1",
+				payload: { n: 1 },
+			});
+			await first.waitFor(waitWork({ sessionId: "p1" }), {});
+			first.journalQueuedStart({
+				kind: "resume",
+				sessionId: "q2",
+				payload: { n: 2 },
+			});
+			// One entry per session.
+			first.journalQueuedStart({
+				kind: "start",
+				sessionId: "q1",
+				payload: { n: 99 },
+			});
+			expect(store.listWaiting().map((w) => w.sessionId)).toEqual([
+				"q1",
+				"p1",
+				"q2",
+			]);
+			first.dispose(); // the old process is gone
+
+			// New process, later, with no limit left.
+			clock = T0 + 3 * 3600_000;
+			vi.setSystemTime(clock);
+			store = new RunnerAvailabilityStore({
+				cyrusHome: home,
+				logger,
+				now: () => clock,
+				marginMs: MARGIN,
+			});
+			const restarted = build();
+			restarted.arm();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(host.startWaiting.mock.calls.map((c) => c[0].sessionId)).toEqual([
+				"q1",
+				"p1",
+				"q2",
+			]);
+			expect(host.startWaiting.mock.calls[0]?.[0].payload).toEqual({ n: 1 });
+			// Started once: nothing starts them a second time.
+			await advance(5 * 60_000);
+			expect(host.startWaiting).toHaveBeenCalledTimes(3);
+			// Still stored until each runner has really started.
+			expect(store.listWaiting()).toHaveLength(3);
+			for (const id of ["q1", "p1", "q2"]) restarted.markStarted(id);
+			expect(store.listWaiting()).toHaveLength(0);
+		});
+
+		it("a stop removes a slot-queued entry", async () => {
+			const failover = build();
+			failover.journalQueuedStart({
+				kind: "start",
+				sessionId: "q1",
+				payload: {},
+			});
+			failover.removeForSession("q1");
+			expect(store.listWaiting()).toHaveLength(0);
+		});
+
+		// D: Gemini detection
+		const geminiFailure = (text: string) => ({
+			type: "result",
+			is_error: true,
+			errors: [text],
+		});
+		const gemini = (): RunnerOrigin => ({
+			runnerType: "gemini",
+			superseded: false,
+		});
+
+		it("any 429 or quota error of the runner is a limit; the same words in assistant text or tool output are not", async () => {
+			const failover = build();
+			for (const text of ["Antigravity CLI exited with code 1: 429", "quota"]) {
+				store.resetBackoff("gemini");
+				rmSync(join(home, AVAILABILITY_FILE_NAME), { force: true });
+				expect(
+					await inspect(failover, geminiFailure(text), gemini(), "gemini"),
+				).toBe("swallow");
+				expect(store.isAvailable("gemini")).toBe(false);
+			}
+			rmSync(join(home, AVAILABILITY_FILE_NAME), { force: true });
+			for (const message of [
+				{
+					type: "assistant",
+					message: {
+						content: [
+							{
+								type: "text",
+								text: "I fixed the 429 handling and the quota check",
+							},
+						],
+					},
+				},
+				{
+					type: "user",
+					message: {
+						content: [
+							{
+								type: "tool_result",
+								tool_use_id: "t",
+								content: "HTTP 429 quota exceeded",
+							},
+						],
+					},
+				},
+			]) {
+				expect(await inspect(failover, message, gemini(), "gemini")).toBe(
+					"forward",
+				);
+			}
+			expect(store.isAvailable("gemini")).toBe(true);
+		});
+
+		it("logs the raw failure text at warn level", async () => {
+			await inspect(
+				build(),
+				geminiFailure("agy: something odd 429"),
+				gemini(),
+				"gemini",
+			);
+			expect(warn).toHaveBeenCalledWith(
+				expect.stringContaining("agy: something odd 429"),
+			);
+		});
+
+		it("uses a reset time that can be read, with no backoff step", async () => {
+			const failover = build();
+			await inspect(
+				failover,
+				geminiFailure("429 RESOURCE_EXHAUSTED. Please retry in 37m"),
+				gemini(),
+				"gemini",
+			);
+			expect(Date.parse(store.read().unavailable.gemini?.until ?? "")).toBe(
+				T0 + 37 * 60_000,
+			);
+			expect(store.backoffFailures("gemini")).toBe(0);
+		});
+
+		it("without a readable reset the retry backs off 5, 10, 20, 40, 60, 60 minutes", async () => {
+			const failover = build();
+			const waits: number[] = [];
+			for (let i = 0; i < 6; i++) {
+				await inspect(
+					failover,
+					geminiFailure("429 Too Many Requests"),
+					gemini(),
+					"gemini",
+				);
+				waits.push(
+					(Date.parse(store.read().unavailable.gemini?.until ?? "") - clock) /
+						60_000,
+				);
+				clock += 24 * 3600_000; // long enough for the limit to be over
+			}
+			expect(waits).toEqual([5, 10, 20, 40, 60, 60]);
+		});
+
+		it("a Gemini run that ends without a limit resets the backoff, and the backoff survives a restart", async () => {
+			const failover = build();
+			await inspect(failover, geminiFailure("429"), gemini(), "gemini");
+			clock += 3600_000;
+			await inspect(failover, geminiFailure("429"), gemini(), "gemini");
+			expect(store.backoffFailures("gemini")).toBe(2);
+
+			// Restart: same files, new objects.
+			store = new RunnerAvailabilityStore({
+				cyrusHome: home,
+				logger,
+				now: () => clock,
+				marginMs: MARGIN,
+			});
+			expect(store.backoffFailures("gemini")).toBe(2);
+			const restarted = build();
+			clock += 3600_000;
+			await inspect(restarted, geminiFailure("429"), gemini(), "gemini");
+			expect(
+				(Date.parse(store.read().unavailable.gemini?.until ?? "") - clock) /
+					60_000,
+			).toBe(20);
+
+			// A clean run resets it.
+			await inspect(
+				restarted,
+				{ type: "result", subtype: "success", is_error: false },
+				gemini(),
+				"gemini",
+			);
+			expect(store.backoffFailures("gemini")).toBe(0);
+			clock += 3600_000;
+			await inspect(restarted, geminiFailure("429"), gemini(), "gemini");
+			expect(
+				(Date.parse(store.read().unavailable.gemini?.until ?? "") - clock) /
+					60_000,
+			).toBe(5);
 		});
 	});
 
@@ -622,14 +1106,12 @@ describe("RunnerFailover", () => {
 				issueIdentifier: "EM-1234",
 				message: toolResult,
 				deliver: async (m) => {
-					if (!origin.superseded) {
-						await failover.inspectMessage({
-							sessionId: "s1",
-							runner: "claude",
-							message: m,
-							origin,
-						});
-					}
+					await failover.inspectMessage({
+						sessionId: "s1",
+						runner: "claude",
+						message: m,
+						origin,
+					});
 				},
 			});
 			expect(host.resumeAfterLimit).toHaveBeenCalledTimes(1);
