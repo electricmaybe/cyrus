@@ -103,6 +103,7 @@ describe("warm-session manual permission policy", () => {
 		// Isolate warmup/attachment from unrelated webhook and server setup,
 		// but execute the real EdgeWorker methods and real ClaudeRunner.start.
 		const worker = Object.assign(Object.create(EdgeWorker.prototype), {
+			runnerOrigins: new WeakMap(),
 			config: {},
 			cyrusHome: fixture,
 			logger,
@@ -218,6 +219,7 @@ describe("warm sessions with toolApprovalMode auto", () => {
 			} as ClaudeRunnerConfig,
 		};
 		const worker = Object.assign(Object.create(EdgeWorker.prototype), {
+			runnerOrigins: new WeakMap(),
 			config: globalMode ? { toolApprovalMode: globalMode } : {},
 			cyrusHome: fixture,
 			logger,
@@ -377,6 +379,7 @@ describe("issue-session toolApprovalMode resolution", () => {
 		const logger = { debug: vi.fn(), withContext: vi.fn() };
 		logger.withContext.mockReturnValue(logger);
 		const worker = Object.assign(Object.create(EdgeWorker.prototype), {
+			runnerOrigins: new WeakMap(),
 			config: { toolApprovalMode: "auto" },
 			logger,
 			skillsPluginResolver: {
