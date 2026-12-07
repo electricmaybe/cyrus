@@ -717,6 +717,59 @@ describe("RunnerFailover", () => {
 			expect(host.startWaiting).toHaveBeenCalledTimes(2);
 			expect(host.postError).not.toHaveBeenCalled();
 		});
+
+		it("a start that outlives the time limit and then returns dropped removes the entry", async () => {
+			limitBoth();
+			let finish: (r: unknown) => void = () => {};
+			host.startWaiting.mockImplementationOnce(
+				() => new Promise((resolve) => (finish = resolve)),
+			);
+			const failover = build();
+			await failover.waitFor(work(), { note: () => "waiting" });
+			await advance(10 * 60_000 + MARGIN);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+			await advance(10 * 60_000); // the start timed out
+			expect(failover.isStarting("s1")).toBe(true);
+			expect(store.listWaiting()).toHaveLength(1);
+			finish("dropped");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(failover.isStarting("s1")).toBe(false);
+			expect(store.listWaiting()).toHaveLength(0);
+			expect(store.hasNoted("s1")).toBe(false);
+		});
+
+		it("a start that outlives the time limit and then parks the work again is started again at the next reset", async () => {
+			limitBoth();
+			let finish: (r: unknown) => void = () => {};
+			host.startWaiting.mockImplementationOnce(
+				() => new Promise((resolve) => (finish = resolve)),
+			);
+			const failover = build();
+			await failover.waitFor(work(), { note: () => "waiting" });
+			await advance(10 * 60_000 + MARGIN);
+			await advance(10 * 60_000); // the start timed out
+			// Late: the start finds the runners limited again and parks the work.
+			store.markUnavailable("claude", new Date(clock + 20 * 60_000), {
+				reason: "again",
+			});
+			store.markUnavailable("gemini", new Date(clock + 20 * 60_000), {
+				reason: "again",
+			});
+			await failover.waitFor(
+				{ kind: "start", sessionId: "s1", payload: { ...startPayload } },
+				{ note: () => "waiting", fromWake: true },
+			);
+			finish(undefined);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(failover.isStarting("s1")).toBe(false);
+			expect(store.listWaiting()).toHaveLength(1);
+			expect(host.postNote).toHaveBeenCalledTimes(1); // no second note
+			await advance(20 * 60_000 + MARGIN);
+			expect(host.startWaiting).toHaveBeenCalledTimes(2);
+			// The next start is a normal one: its first message removes the entry.
+			failover.markStarted("s1");
+			expect(store.listWaiting()).toHaveLength(0);
+		});
 	});
 
 	describe("review fixes", () => {

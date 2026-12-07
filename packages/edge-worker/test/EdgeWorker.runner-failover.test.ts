@@ -471,7 +471,53 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 		expect(geminiConfigs).toHaveLength(0);
 		await vi.advanceTimersByTimeAsync(2 * 60_000);
 		expect(geminiConfigs).toHaveLength(1);
-		expect(manager.createThoughtActivity).toHaveBeenCalledTimes(2); // + the handoff note
+		// The waiting note already said the work continues: no handoff note.
+		expect(manager.createThoughtActivity).toHaveBeenCalledTimes(1);
+		expect(geminiRunner.start.mock.calls[0][0]).toContain("<handoff>");
+	});
+
+	it("both limited: parked work that starts while its runner is still limited and the other is free posts no second note", async () => {
+		// The session was handed to Gemini earlier; then both runners are limited.
+		session.metadata.runnerHandoff = {
+			from: "claude",
+			to: "gemini",
+			at: Date.now(),
+		};
+		session.geminiSessionId = "gemini-conv-1";
+		const store = worker.runnerAvailabilityStore;
+		store.markUnavailable("claude", new Date("2026-12-07T14:40:00Z"), {
+			reason: "t",
+			limitName: "5-hour limit",
+		});
+		store.markUnavailable("gemini", new Date("2026-12-07T15:00:00Z"), {
+			reason: "t",
+		});
+		await worker.resumeAgentSession(
+			session,
+			repo,
+			"s1",
+			manager,
+			"go",
+			"",
+			false,
+		);
+		expect(store.listWaiting()).toHaveLength(1);
+		expect(manager.createThoughtActivity).toHaveBeenCalledTimes(1);
+		expect(manager.createThoughtActivity.mock.calls[0][1]).toBe(
+			"Claude and Gemini are both at their usage limit. This work continues automatically at about 14:42 UTC.",
+		);
+		// Wake: Claude is free again, Gemini (the session's runner) is not.
+		await vi.advanceTimersByTimeAsync(21 * 60_000);
+		expect(geminiConfigs).toHaveLength(0);
+		expect(claudeConfigs).toHaveLength(1);
+		expect(session.metadata.runnerHandoff).toMatchObject({
+			from: "gemini",
+			to: "claude",
+		});
+		const prompt = claudeRunner.startStreaming.mock.calls[0][0] as string;
+		expect(prompt).toContain("<handoff>");
+		expect(prompt).toContain("stopped by a Gemini usage limit");
+		expect(manager.createThoughtActivity).toHaveBeenCalledTimes(1); // no second note
 	});
 
 	it("a stop signal for the session removes waiting work", async () => {

@@ -801,8 +801,8 @@ export class RunnerFailover {
 	/**
 	 * Start stored work, but do not let one hanging start (workspace creation,
 	 * a setup script) block the other entries. On timeout the entry stays stored
-	 * and in flight; the next entry goes on. A late failure is handled like a
-	 * failed start.
+	 * and in flight; the next entry goes on. A late result is handled like one
+	 * that arrived in time; a late failure like a failed start.
 	 */
 	private async startWithTimeout(
 		work: WaitingWork,
@@ -818,12 +818,30 @@ export class RunnerFailover {
 				this.logger.error(
 					`Starting waiting work ${work.id} has not issued its runner after ${Math.round(START_TIMEOUT_MS / 60_000)} min; the entry stays stored and the next entry goes on`,
 				);
-				start.catch((error) => {
-					this.logger.error(`Late failure starting ${work.id}:`, error);
-					this.starting.delete(work.id);
-					this.retryAt.set(work.id, this.now() + VALIDATION_RETRY_MS);
-					this.host.onStartEnded?.(work.sessionId, "failed");
-				});
+				start.then(
+					(late) => {
+						// A late result is handled like one that arrived in time.
+						if (this.shuttingDown) return;
+						if (late === "dropped") {
+							this.logger.warn(
+								`Dropping waiting work for session ${work.sessionId}: it can no longer start (late result)`,
+							);
+							this.dropEntry(work);
+							return;
+						}
+						this.retries.delete(work.id);
+						this.retryAt.delete(work.id);
+						if (this.reparked.delete(work.id)) {
+							this.starting.delete(work.id);
+						}
+					},
+					(error) => {
+						this.logger.error(`Late failure starting ${work.id}:`, error);
+						this.starting.delete(work.id);
+						this.retryAt.set(work.id, this.now() + VALIDATION_RETRY_MS);
+						this.host.onStartEnded?.(work.sessionId, "failed");
+					},
+				);
 			}
 			return result;
 		} finally {
