@@ -451,8 +451,6 @@ describe("EdgeWorker - Missing Session/Repository Recovery (CYPACK-852)", () => 
 				mockSession,
 			]);
 
-			mockAgentSessionManager.getSession.mockReturnValue(mockSession);
-
 			const webhook = createUnassignmentWebhook();
 
 			// Act

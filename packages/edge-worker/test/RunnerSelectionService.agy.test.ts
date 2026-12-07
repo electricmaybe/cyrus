@@ -36,14 +36,11 @@ describe("RunnerSelectionService (Antigravity / Gemini 4 Neon)", () => {
 			runnerType: "gemini",
 			modelOverride: "gemini-4-neon",
 			fallbackModelOverride: "gemini-4-hydrogen",
-			explicit: true,
 		});
-		// A repository default is a default, not an explicit choice.
 		expect(svc.determineRunnerSelection([], "", "gemini")).toEqual({
 			runnerType: "gemini",
 			modelOverride: "gemini-4-neon",
 			fallbackModelOverride: "gemini-4-hydrogen",
-			explicit: false,
 		});
 	});
 });

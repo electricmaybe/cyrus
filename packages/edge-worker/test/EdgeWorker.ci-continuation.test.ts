@@ -26,7 +26,6 @@ function fixture() {
 			getSession: vi.fn(() => session),
 			addAgentRunner: vi.fn(),
 		},
-		handoffs: new Map(), // sessions whose runner is being replaced after a usage limit
 		resumeAgentSession: vi.fn().mockResolvedValue(undefined),
 		buildAgentRunnerConfig: vi.fn().mockResolvedValue({
 			config: { resumeSessionId: session.codexSessionId },
