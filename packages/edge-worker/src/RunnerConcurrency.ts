@@ -134,7 +134,7 @@ export function capRunnerStarts(
 ): IAgentRunner {
 	// A stop (or an interrupt) of a runner that still waits for its slot
 	// cancels the start: the runner never starts and the slot goes to the next
-	// in line. A cancelled start resolves `undefined` (see RunnerStartResult).
+	// in line. A cancelled start resolves `undefined` (the start result is `undefined`, see `IAgentRunner.start`).
 	let stopped = false;
 	let cancelWait: (() => void) | undefined;
 	let held = false;

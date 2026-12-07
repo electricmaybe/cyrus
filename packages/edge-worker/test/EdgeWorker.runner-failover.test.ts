@@ -1597,6 +1597,50 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 			expect(w.handoffs.has("s1")).toBe(false); // nothing left behind
 		});
 
+		it("F2: a cancelled start record with no start under way never holds a prompt", () => {
+			const w = bootWorker();
+			w.beginHandoff("s1", true);
+			w.cancelHandoff("s1");
+			const held = w.holdPromptDuringHandoff("s1", {
+				promptBody: "hello",
+			} as any);
+			expect(held).toBe(false);
+			expect(w.handoffs.has("s1")).toBe(false);
+		});
+
+		it("F5: a stop during a wake start does not park the work again", async () => {
+			const w = bootWorker();
+			w.beginHandoff("s1", true);
+			w.postInstantAcknowledgment = vi.fn(async () => {});
+			w.createCyrusAgentSession = vi.fn(async () => ({
+				session: { id: "s1", metadata: {} },
+				fullIssue: { id: "issue-1", identifier: "EM-1" },
+				workspace: {},
+				attachmentResult: { manifest: "" },
+				attachmentsDir: "",
+				allowedDirectories: [],
+			}));
+			// The stop arrives while the labels are read.
+			w.fetchIssueLabels = vi.fn(async () => {
+				w.cancelHandoff("s1");
+				return [];
+			});
+			w.planRunnerAvailability = vi.fn(async () => ({ action: "wait" }));
+			await w
+				.initializeAgentRunner(
+					{ id: "s1", issue: { id: "issue-1", identifier: "EM-1" } },
+					[{ id: "test-repo" }],
+					"ws",
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					true,
+				)
+				.catch(() => {});
+			expect(w.planRunnerAvailability).not.toHaveBeenCalled();
+		});
+
 		it("N7: a Claude start that waits for a full Claude cap does not hold a global slot", async () => {
 			worker.runnerSlots = new SessionSemaphore(2);
 			worker.claudeRunnerSlots = new SessionSemaphore(1);

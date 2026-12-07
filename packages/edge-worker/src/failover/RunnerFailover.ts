@@ -472,6 +472,9 @@ export class RunnerFailover {
 	 * work has really started, so it no longer needs to be stored.
 	 */
 	markStarted(sessionId: string): void {
+		// A shutdown kills the runners, whose error results arrive here: the
+		// entry is what the next boot starts, so it stays.
+		if (this.shuttingDown) return;
 		const id = RunnerFailover.waitingId(sessionId);
 		if (!this.starting.has(id)) return;
 		this.starting.delete(id);
@@ -734,6 +737,7 @@ export class RunnerFailover {
 					this.host.onStartEnded?.(work.sessionId, "failed");
 					return;
 				}
+				if (this.shuttingDown) return;
 				if (!verdict.ok) {
 					// The issue is closed or taken away from Cyrus: nothing changes on it.
 					this.logger.warn(
@@ -744,12 +748,17 @@ export class RunnerFailover {
 				}
 			}
 			// A stop, unassignment or follow-up may have arrived meanwhile.
+			if (this.shuttingDown) return;
 			const fresh = this.store.getWaiting(id);
 			if (!fresh) {
 				this.starting.delete(id);
+				// Nobody else ends the start record a prompt or stop may have made.
+				this.host.onStartEnded?.(work.sessionId, "removed");
 				return;
 			}
-			const result = await this.host.startWaiting(fresh);
+			const result = await this.startWithTimeout(fresh);
+			if (this.shuttingDown) return;
+			if (result === START_TIMED_OUT) return;
 			if (result === "dropped") {
 				this.logger.warn(
 					`Dropping waiting work for session ${work.sessionId}: it can no longer start`,
@@ -786,6 +795,39 @@ export class RunnerFailover {
 				work,
 				`Could not start this work after the usage limit reset: ${error instanceof Error ? error.message : String(error)}`,
 			);
+		}
+	}
+
+	/**
+	 * Start stored work, but do not let one hanging start (workspace creation,
+	 * a setup script) block the other entries. On timeout the entry stays stored
+	 * and in flight; the next entry goes on. A late failure is handled like a
+	 * failed start.
+	 */
+	private async startWithTimeout(
+		work: WaitingWork,
+	): Promise<unknown | typeof START_TIMED_OUT> {
+		const start = this.host.startWaiting(work);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<typeof START_TIMED_OUT>((resolve) => {
+			timer = setTimeout(() => resolve(START_TIMED_OUT), START_TIMEOUT_MS);
+		});
+		try {
+			const result = await Promise.race([start, timeout]);
+			if (result === START_TIMED_OUT) {
+				this.logger.error(
+					`Starting waiting work ${work.id} has not issued its runner after ${Math.round(START_TIMEOUT_MS / 60_000)} min; the entry stays stored and the next entry goes on`,
+				);
+				start.catch((error) => {
+					this.logger.error(`Late failure starting ${work.id}:`, error);
+					this.starting.delete(work.id);
+					this.retryAt.set(work.id, this.now() + VALIDATION_RETRY_MS);
+					this.host.onStartEnded?.(work.sessionId, "failed");
+				});
+			}
+			return result;
+		} finally {
+			if (timer) clearTimeout(timer);
 		}
 	}
 
@@ -836,6 +878,9 @@ export class RunnerFailover {
 const WAKE_CHECK_INTERVAL_MS = 60_000;
 /** Pauses before the retries of a start that failed with an error (1, 5, 15 min). */
 const START_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
+/** The part of a stored start before its runner is issued may take this long. */
+const START_TIMEOUT_MS = 10 * 60_000;
+const START_TIMED_OUT = Symbol("start-timed-out");
 /** Pause before the issue of stored work is read again after a read failed. */
 const VALIDATION_RETRY_MS = 15 * 60_000;
 

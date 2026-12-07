@@ -5268,6 +5268,11 @@ ${taskSection}`;
 				// For the check before a restored start (still delegated?).
 				delegateId: delegateIdOf(fullIssue) ?? null,
 			};
+			// A stop must not park the work again.
+			if (this.isHandoffCancelled(sessionId)) {
+				log.info(`Start of ${sessionId} was cancelled; not parking it again`);
+				return;
+			}
 			const availabilityPlan = await this.planRunnerAvailability({
 				session,
 				repository: primaryRepo,
@@ -6174,6 +6179,16 @@ ${taskSection}`;
 			this.beginHandoff(sessionId, true);
 			handoff = this.handoffs.get(sessionId);
 			if (!handoff) return false;
+		}
+		// Safety net: a cancelled start record with no start under way has no
+		// owner that would end it; it must never swallow prompts.
+		if (
+			handoff.forStart &&
+			handoff.cancelled &&
+			!this.runnerFailover.isStarting(sessionId)
+		) {
+			this.handoffs.delete(sessionId);
+			return false;
 		}
 		handoff.held.push(prompt);
 		this.logger.info(

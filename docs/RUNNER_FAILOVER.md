@@ -111,6 +111,13 @@ A prompt that arrives while an entry is being started (or while a runner waits f
 
 **The in-memory slot queue itself** (`SessionSemaphore`) is not what is persisted; the entries above are, and they are rebuilt into a queue on boot. One note is posted per wait (also across retries of the same wait); a run that ends without a limit ends the wait. A stop on a session with no running runner (parked work, a start or resume still under way) removes or cancels the work and sets no stop flag; a start or resume under way is cancelled by a stop with the failover on or off.
 
+A stored start that does not issue its runner within 10 minutes (workspace creation, a setup script) stays stored and the next entry goes on; a late failure is retried like any failed start.
+
+## Known limits
+
+- A stop that arrives while a new session's worktree is still being created answers "No active session was found", and the runner still starts (this existed before the failover).
+- Prompts held during a start are merged as text; `allowedDirectories` comes from the first prompt.
+
 ## How the limit is detected
 
 Claude (from the messages the SDK emits; `subtype` is not consulted because a limit result has `subtype: "success"` with `is_error: true`). A limit is only:

@@ -292,7 +292,8 @@ describe("runner failover: review round 3", () => {
 					});
 				}),
 		);
-		await advance(10 * 60_000 + MARGIN); // wake starts "a" and waits for it
+		clock += 10 * 60_000 + MARGIN; // the clock jumps; the timers run briefly
+		await vi.advanceTimersByTimeAsync(61_000); // wake starts "a" and waits for it
 		// State changes during the wake arm a zero-delay timer: stop "z".
 		store.addWaiting({
 			id: "session:z",
@@ -363,5 +364,67 @@ describe("runner failover: review round 3", () => {
 		restarted.arm();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(host.startWaiting).toHaveBeenCalledTimes(1);
+	});
+
+	// ---- Round 4 -------------------------------------------------------------
+	it("F1: a runner error result during shutdown does not remove the entry of a silent start", async () => {
+		const f = build();
+		journal(f);
+		const restarted = reboot(f);
+		host.startWaiting.mockImplementationOnce(() => new Promise(() => {}));
+		restarted.arm();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(restarted.isStarting("s1")).toBe(true);
+		restarted.beginShutdown();
+		restarted.markStarted("s1"); // the error result of the killed process
+		expect(store.listWaiting().map((w) => w.sessionId)).toEqual(["s1"]);
+	});
+
+	it("F2: work removed while it is being validated ends the start record", async () => {
+		const f = build();
+		journal(f);
+		const restarted = reboot(f);
+		let verdict!: () => void;
+		host.validateWork.mockImplementationOnce(
+			() => new Promise((r) => (verdict = () => r({ ok: true }))),
+		);
+		restarted.arm();
+		await vi.advanceTimersByTimeAsync(0);
+		restarted.removeForSession("s1");
+		verdict();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(host.startWaiting).not.toHaveBeenCalled();
+		expect(host.onStartEnded).toHaveBeenLastCalledWith("s1", "removed");
+	});
+
+	it("F3: nothing is started when the shutdown began during the issue check", async () => {
+		const f = build();
+		journal(f);
+		const restarted = reboot(f);
+		let verdict!: () => void;
+		host.validateWork.mockImplementationOnce(
+			() => new Promise((r) => (verdict = () => r({ ok: true }))),
+		);
+		restarted.arm();
+		await vi.advanceTimersByTimeAsync(0);
+		restarted.beginShutdown();
+		verdict();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(host.startWaiting).not.toHaveBeenCalled();
+	});
+
+	it("F4: a start that never returns does not block the next entry", async () => {
+		const f = build();
+		journal(f, "hang");
+		journal(f, "next");
+		const restarted = reboot(f);
+		host.startWaiting.mockImplementationOnce(() => new Promise(() => {}));
+		restarted.arm();
+		await vi.advanceTimersByTimeAsync(10 * 60_000 + 1);
+		expect(host.startWaiting.mock.calls.map((c) => c[0].sessionId)).toEqual([
+			"hang",
+			"next",
+		]);
+		expect(store.listWaiting().map((w) => w.sessionId)).toContain("hang");
 	});
 });

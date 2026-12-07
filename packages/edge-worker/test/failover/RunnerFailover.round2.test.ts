@@ -186,7 +186,8 @@ describe("runner failover: review round 2", () => {
 					release = resolve;
 				}),
 		);
-		await advance(10 * 60_000 + MARGIN);
+		clock += 10 * 60_000 + MARGIN; // the clock jumps; the timers run briefly
+		await vi.advanceTimersByTimeAsync(61_000);
 		expect(host.startWaiting).toHaveBeenCalledTimes(1); // a, still starting
 		failover.removeForSession("b"); // stopped meanwhile
 		expect(failover.appendFollowUp("c", { promptBody: "and also this" })).toBe(
