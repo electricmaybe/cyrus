@@ -363,9 +363,18 @@ describe("RunnerFailover", () => {
 		rmSync(home, { recursive: true, force: true });
 	});
 
+	// Move now() and the fake timers together, in steps no longer than the
+	// coordinator's 60 s wake check: if now() ran ahead of the timers by a whole
+	// long advance, a timer armed for "1 ms from now()" would fire again for
+	// every fake millisecond of the rest of that advance.
 	const advance = async (ms: number) => {
-		clock += ms;
-		await vi.advanceTimersByTimeAsync(ms);
+		let left = ms;
+		do {
+			const step = Math.min(left, 60_000);
+			clock += step;
+			await vi.advanceTimersByTimeAsync(step);
+			left -= step;
+		} while (left > 0);
 	};
 
 	describe("handoff", () => {
