@@ -167,6 +167,8 @@ describe("runner failover: review round 2", () => {
 		expect(host.startWaiting).not.toHaveBeenCalled();
 		expect(store.listWaiting()).toHaveLength(1);
 		await advance(60_000);
+		expect(host.startWaiting).not.toHaveBeenCalled(); // not before 15 minutes
+		await advance(14 * 60_000);
 		expect(host.startWaiting).toHaveBeenCalledTimes(1);
 	});
 
@@ -225,6 +227,10 @@ describe("runner failover: review round 2", () => {
 			kind: "start",
 			sessionId: "s1",
 			payload: startPayload,
+		});
+		// The runner process is really started (slot granted): one attempt.
+		host.startWaiting.mockImplementation(async (w: { sessionId: string }) => {
+			current.countAttempt(w.sessionId);
 		});
 		// Three boots: each starts it (and "crashes" before the first message).
 		for (let boot = 1; boot <= 3; boot++) {

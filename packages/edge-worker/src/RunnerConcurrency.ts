@@ -129,11 +129,20 @@ export class SessionSemaphore {
 export function capRunnerStarts(
 	runner: IAgentRunner,
 	semaphore: SessionSemaphore,
+	/** Called when the slot is granted, right before the runner is started. */
+	onStarting?: () => void,
 ): IAgentRunner {
-	// A stop of a runner that still waits for its slot cancels the start: the
-	// runner never starts and the slot goes to the next in line.
+	// A stop (or an interrupt) of a runner that still waits for its slot
+	// cancels the start: the runner never starts and the slot goes to the next
+	// in line. A cancelled start resolves `undefined` (see RunnerStartResult).
 	let stopped = false;
 	let cancelWait: (() => void) | undefined;
+	let held = false;
+	const releaseSlot = () => {
+		if (!held) return;
+		held = false;
+		semaphore.release();
+	};
 	const gate = async <T>(run: () => Promise<T>): Promise<T | undefined> => {
 		if (stopped) return undefined;
 		const wait = semaphore.acquireCancellable();
@@ -141,11 +150,13 @@ export function capRunnerStarts(
 		const granted = await wait.promise;
 		cancelWait = undefined;
 		if (!granted) return undefined;
+		held = true;
 		try {
 			if (stopped) return undefined;
+			onStarting?.();
 			return await run();
 		} finally {
-			semaphore.release();
+			releaseSlot();
 		}
 	};
 
@@ -156,6 +167,27 @@ export function capRunnerStarts(
 					stopped = true;
 					cancelWait?.();
 					return (target.stop as (...a: unknown[]) => unknown)(...args);
+				};
+			}
+			if (property === "interrupt" && typeof target.interrupt === "function") {
+				const interrupt = Reflect.get(target, property, receiver);
+				return (...args: unknown[]) => {
+					// Still queued: there is no turn to interrupt, the stop is for
+					// the start itself.
+					if (cancelWait) {
+						stopped = true;
+						cancelWait();
+					}
+					return typeof interrupt === "function"
+						? (interrupt as (...a: unknown[]) => unknown).apply(target, args)
+						: undefined;
+				};
+			}
+			if (property === "releaseSlotWhileIdle") {
+				const inner = Reflect.get(target, property, receiver);
+				return () => {
+					releaseSlot();
+					if (typeof inner === "function") (inner as () => void).call(target);
 				};
 			}
 			if (property === "start") {
@@ -175,6 +207,18 @@ export function capRunnerStarts(
 			return Reflect.get(target, property, receiver);
 		},
 	});
+}
+
+/**
+ * Give back the slots a session holds while it only waits for a wakeup it
+ * scheduled itself (nothing runs; the CLI starts the next turn on its own, so
+ * that turn cannot be gated and runs without a slot). Safe to call on any
+ * runner; a wrapped runner releases each of its slots once.
+ */
+export function releaseSlotsWhileIdle(runner: unknown): void {
+	const fn = (runner as { releaseSlotWhileIdle?: () => void } | undefined)
+		?.releaseSlotWhileIdle;
+	if (typeof fn === "function") fn.call(runner);
 }
 
 /** Default cap on parallel sessions of one runner type (Claude and Gemini). */

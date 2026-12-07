@@ -33,6 +33,10 @@ export interface RunnerOrigin {
 	 * handoff, shutdown). Its error result is never a usage limit.
 	 */
 	stopped?: boolean;
+	/** The `stopped` mark came from an interrupt: it ends with that turn's result. */
+	interruptStop?: boolean;
+	/** Session this run belongs to (counts start attempts of stored work). */
+	sessionId?: string;
 }
 
 /** A user prompt kept with parked work (several can arrive while it waits). */
@@ -80,11 +84,19 @@ export interface FailoverHost {
 	 * The start of a session's runner ended: the first message arrived
 	 * ("started"), it ended or failed ("settled" / "failed"), work was parked
 	 * again ("parked") or removed ("removed"). Prompts held while it was
-	 * starting are delivered (or dropped on "removed").
+	 * starting are delivered (or dropped on "removed"). "cancelled" is a stop,
+	 * an unassignment or a closed issue: the start in progress must not
+	 * attach a runner.
 	 */
 	onStartEnded?(
 		sessionId: string,
-		reason: "started" | "settled" | "failed" | "parked" | "removed",
+		reason:
+			| "started"
+			| "settled"
+			| "failed"
+			| "parked"
+			| "removed"
+			| "cancelled",
 	): void;
 	postNote(sessionId: string, text: string): Promise<void>;
 	/** Surface a failure on the issue; never fail silently. */
@@ -129,6 +141,9 @@ export class RunnerFailover {
 	private deferred: boolean;
 	private booted = false;
 	private readonly restoreEnabled: () => boolean;
+	private shuttingDown = false;
+	private waking = false;
+	private wakeAgain = false;
 	/** Failed start attempts per entry, and when the next try may happen. */
 	private readonly retries = new Map<string, number>();
 	private readonly retryAt = new Map<string, number>();
@@ -198,6 +213,15 @@ export class RunnerFailover {
 		// shutdown) reports its last stderr lines as an error: never a limit.
 		const stopRequested =
 			this.host.isStopRequested(sessionId) || origin.stopped === true;
+		// An interrupt only ends the turn it interrupted: the mark goes with
+		// that turn's result, so a real limit of a later turn is still seen.
+		if (
+			origin.interruptStop &&
+			(message as { type?: string })?.type === "result"
+		) {
+			origin.stopped = false;
+			origin.interruptStop = false;
+		}
 		if (runner === "claude") {
 			signal = stopRequested
 				? null
@@ -333,6 +357,9 @@ export class RunnerFailover {
 
 	/** Earliest instant (epoch ms) the work could start on a usable runner. */
 	wakeTimeFor(work: Pick<WaitingWork, "requiredRunner">): number | undefined {
+		// With the failover switched off, limits left in the file are ignored:
+		// stored slot-queue entries must not wait for them.
+		if (!this.enabled()) return undefined;
 		const times = (
 			work.requiredRunner
 				? [work.requiredRunner]
@@ -500,7 +527,7 @@ export class RunnerFailover {
 			this.retries.delete(w.id);
 			this.retryAt.delete(w.id);
 			this.guard(() => this.store.setNoted(w.sessionId, false));
-			this.host.onStartEnded?.(w.sessionId, "removed");
+			this.host.onStartEnded?.(w.sessionId, "cancelled");
 		}
 		if (removed.length > 0) {
 			this.logger.info(
@@ -546,6 +573,28 @@ export class RunnerFailover {
 		this.timer = null;
 	}
 
+	/**
+	 * The process is shutting down: runners are being stopped, which settles
+	 * queued and in-flight starts. None of that may touch the stored entries;
+	 * they are what the next boot starts. Only a stop for one session removes
+	 * its entry (`removeForSession` / `removeForIssue`).
+	 */
+	beginShutdown(): void {
+		this.shuttingDown = true;
+		this.dispose();
+	}
+
+	/**
+	 * The runner process of this session is really being started now (its
+	 * slot was granted). Counts one start attempt of its stored entry; waiting
+	 * for a slot or failing before the start is not an attempt.
+	 */
+	countAttempt(sessionId: string): void {
+		const id = RunnerFailover.waitingId(sessionId);
+		if (!this.starting.has(id)) return;
+		this.guard(() => this.store.beginAttempt(id));
+	}
+
 	private safeArm(): void {
 		try {
 			this.armTimer();
@@ -588,46 +637,66 @@ export class RunnerFailover {
 
 	private async wake(): Promise<void> {
 		this.timer = null;
-		if (this.deferred) return;
+		if (this.deferred || this.shuttingDown) return;
+		// One pass at a time: a request that comes in during a pass (a timer
+		// armed by a state change) runs one more pass afterwards. Two passes at
+		// once would start later entries before earlier ones.
+		if (this.waking) {
+			this.wakeAgain = true;
+			return;
+		}
+		this.waking = true;
 		try {
-			// In stored order: the order work was queued in. The list is only the
-			// order; every entry is read again just before it starts, because
-			// starting an earlier one takes a while (workspace, setup script) and
-			// work may have been stopped, closed or extended meanwhile.
-			for (const id of this.store.listWaiting().map((w) => w.id)) {
-				const work = this.store.getWaiting(id);
-				if (!work || this.starting.has(id)) continue;
-				if (this.readyAt(work) > this.now()) continue; // limited or pausing
-				if (this.now() - Date.parse(work.createdAt) > MAX_WAITING_AGE_MS) {
-					this.logger.warn(
-						`Dropping waiting work ${id}: older than 8 days (created ${work.createdAt})`,
-					);
-					this.dropEntry(work);
-					continue;
-				}
-				if ((work.attempts ?? 0) >= MAX_START_ATTEMPTS) {
-					await this.giveUp(
-						work,
-						`This work was started ${MAX_START_ATTEMPTS} times without producing any output (the process may be crashing while it starts). It was removed from the queue and will not be retried automatically.`,
-					);
-					continue;
-				}
-				// The entry stays stored until the runner has really started (first
-				// message), so a restart in between does not lose it. If the start
-				// path finds the runner limited again it calls waitFor(fromWake).
-				this.starting.add(work.id);
-				// One after the other, so the runners reach their slot queue in the
-				// stored order. The host returns once the start is issued.
-				await this.startWork(work);
-			}
+			do {
+				this.wakeAgain = false;
+				await this.wakePass();
+			} while (this.wakeAgain && !this.shuttingDown);
 		} catch (error) {
 			this.logger.error("Waking parked work failed:", error);
 		} finally {
+			this.waking = false;
 			this.safeArm();
 		}
 	}
 
+	private async wakePass(): Promise<void> {
+		// In stored order: the order work was queued in. The list is only the
+		// order; every entry is read again just before it starts, because
+		// starting an earlier one takes a while (workspace, setup script) and
+		// work may have been stopped, closed or extended meanwhile.
+		for (const id of this.store.listWaiting().map((w) => w.id)) {
+			if (this.shuttingDown) return;
+			const work = this.store.getWaiting(id);
+			if (!work || this.starting.has(id)) continue;
+			// Too old: dropped whether or not it could start now.
+			if (this.now() - Date.parse(work.createdAt) > MAX_WAITING_AGE_MS) {
+				this.logger.warn(
+					`Dropping waiting work ${id}: older than 8 days (created ${work.createdAt})`,
+				);
+				this.dropEntry(work);
+				continue;
+			}
+			if (this.readyAt(work) > this.now()) continue; // limited or pausing
+			if ((work.attempts ?? 0) >= MAX_START_ATTEMPTS) {
+				await this.giveUp(
+					work,
+					`This work was started ${MAX_START_ATTEMPTS} times without producing any output (the process may be crashing while it starts). It was removed from the queue and will not be retried automatically.`,
+				);
+				continue;
+			}
+			// The entry stays stored until the runner has really started (first
+			// message), so a restart in between does not lose it. If the start
+			// path finds the runner limited again it calls waitFor(fromWake).
+			this.starting.add(work.id);
+			// One after the other, so the runners reach their slot queue in the
+			// stored order. The host returns once the start is issued.
+			await this.startWork(work);
+		}
+	}
+
 	private dropEntry(work: WaitingWork): void {
+		// A shutdown never removes stored work (see beginShutdown).
+		if (this.shuttingDown) return;
 		this.starting.delete(work.id);
 		this.retries.delete(work.id);
 		this.retryAt.delete(work.id);
@@ -640,6 +709,7 @@ export class RunnerFailover {
 
 	/** Remove an entry for good and say so once on the issue. */
 	private async giveUp(work: WaitingWork, text: string): Promise<void> {
+		if (this.shuttingDown) return;
 		this.logger.error(`Giving up on waiting work ${work.id}: ${text}`);
 		this.dropEntry(work);
 		await this.reportFailure(work.sessionId, text);
@@ -647,12 +717,23 @@ export class RunnerFailover {
 
 	private async startWork(work: WaitingWork): Promise<void> {
 		const id = work.id;
-		// Counted and stored before the start: a start that crashes the process
-		// is still counted at the next boot.
-		this.guard(() => this.store.beginAttempt(id));
 		try {
 			if (this.host.validateWork) {
-				const verdict = await this.host.validateWork(work);
+				let verdict: { ok: true } | { ok: false; reason: string };
+				try {
+					verdict = await this.host.validateWork(work);
+				} catch (error) {
+					// The issue could not be read (network error, timeout, 5xx): that
+					// says nothing about the work. It stays stored and is checked again
+					// every 15 minutes until it is too old.
+					this.starting.delete(id);
+					this.retryAt.set(id, this.now() + VALIDATION_RETRY_MS);
+					this.logger.warn(
+						`Could not check the issue of waiting work for session ${work.sessionId} (${work.issueIdentifier ?? "?"}); the entry stays stored and is checked again in ${Math.round(VALIDATION_RETRY_MS / 60_000)} min: ${error instanceof Error ? error.message : String(error)}`,
+					);
+					this.host.onStartEnded?.(work.sessionId, "failed");
+					return;
+				}
 				if (!verdict.ok) {
 					// The issue is closed or taken away from Cyrus: nothing changes on it.
 					this.logger.warn(
@@ -678,11 +759,9 @@ export class RunnerFailover {
 			}
 			this.retries.delete(id);
 			this.retryAt.delete(id);
-			// Back to waiting (a runner was limited again): not in flight any more,
-			// and not a real start either.
+			// Back to waiting (a runner was limited again): not in flight any more.
 			if (this.reparked.delete(id)) {
 				this.starting.delete(id);
-				this.guard(() => this.store.undoAttempt(id));
 			}
 		} catch (error) {
 			this.logger.error(
@@ -691,9 +770,8 @@ export class RunnerFailover {
 			);
 			this.starting.delete(id);
 			this.reparked.delete(id);
-			// A thrown error is a failed call, not a start that stalled.
-			this.guard(() => this.store.undoAttempt(id));
 			this.host.onStartEnded?.(work.sessionId, "failed");
+			if (this.shuttingDown) return;
 			const failures = this.retries.get(id) ?? 0;
 			if (failures < START_RETRY_DELAYS_MS.length) {
 				this.retries.set(id, failures + 1);
@@ -715,6 +793,9 @@ export class RunnerFailover {
 	startSettled(sessionId: string): void {
 		const id = RunnerFailover.waitingId(sessionId);
 		// Only an entry of this start; work parked again in the meantime stays.
+		// A shutdown stops the runners, which settles their starts: the entry
+		// is what the next boot starts, so it stays.
+		if (this.shuttingDown) return;
 		if (!this.starting.delete(id)) return;
 		this.retries.delete(id);
 		this.store.removeWaiting((w) => w.id === id);
@@ -755,6 +836,8 @@ export class RunnerFailover {
 const WAKE_CHECK_INTERVAL_MS = 60_000;
 /** Pauses before the retries of a start that failed with an error (1, 5, 15 min). */
 const START_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
+/** Pause before the issue of stored work is read again after a read failed. */
+const VALIDATION_RETRY_MS = 15 * 60_000;
 
 export function promptOf(payload: Record<string, unknown>): WaitingPrompt {
 	return {
@@ -805,6 +888,8 @@ export function markOriginOnStop<T extends object>(
 			) {
 				return (...args: unknown[]) => {
 					origin.stopped = true;
+					// An interrupt ends one turn; a stop ends the run.
+					if (property === "interrupt") origin.interruptStop = true;
 					return (value as (...a: unknown[]) => unknown).apply(target, args);
 				};
 			}

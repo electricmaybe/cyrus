@@ -479,18 +479,6 @@ export class RunnerAvailabilityStore {
 		return attempts;
 	}
 
-	/** Take a start attempt back (the start failed with an error and is retried). */
-	undoAttempt(id: string): void {
-		this.readFile();
-		const entry = this.waiting.find((w) => w.id === id);
-		if (!entry?.attempts) return;
-		const attempts = entry.attempts - 1;
-		this.waiting = this.waiting.map((w) =>
-			w.id === id ? { ...w, attempts } : w,
-		);
-		this.flush(this.read().unavailable);
-	}
-
 	/** Remove waiting work matching the predicate; returns what was removed. */
 	removeWaiting(predicate: (work: WaitingWork) => boolean): WaitingWork[] {
 		this.readFile();

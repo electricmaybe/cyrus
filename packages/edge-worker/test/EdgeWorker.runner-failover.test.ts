@@ -974,16 +974,15 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 			return w;
 		};
 
-		it("defaults to a cap of 5 like the Gemini variable; 0 or unlimited means no cap and the runner is not wrapped", () => {
+		it("defaults to a cap of 5 like the Gemini variable; 0 or unlimited means no cap", () => {
 			const unset = newWorker();
 			expect(unset.claudeRunnerSlots.currentLimit).toBe(5);
-			expect(unset.buildRunnerForType("claude", {})).not.toBe(claudeRunner); // capped
+			expect(unset.createRunnerForType("claude", {})).not.toBe(claudeRunner); // capped
 			expect(newWorker("3").claudeRunnerSlots.currentLimit).toBe(3);
 			expect(newWorker("junk").claudeRunnerSlots.currentLimit).toBe(5);
 			for (const off of ["0", "unlimited"]) {
 				const w = newWorker(off);
 				expect(w.claudeRunnerSlots.currentLimit).toBe(Number.POSITIVE_INFINITY);
-				expect(w.buildRunnerForType("claude", {})).toBe(claudeRunner);
 			}
 		});
 
@@ -1507,6 +1506,258 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 			expect(worker.runnerAvailabilityStore.isAvailable("gemini")).toBe(true);
 			expect(manager.prepareForRunnerHandoff).not.toHaveBeenCalled();
 			expect(manager.handleClaudeMessage).toHaveBeenCalledTimes(1); // forwarded normally
+		});
+
+		// ---- review round 3 ---------------------------------------------------
+		const unassignWebhook = {
+			notification: { issue: { id: "issue-123", identifier: "TEST-123" } },
+		};
+
+		it("N1: a graceful shutdown keeps queued and parked entries in the file; the next process starts each once", async () => {
+			worker.claudeRunnerSlots = new SessionSemaphore(1);
+			await worker.claudeRunnerSlots.acquire(); // another session holds the only slot
+			manager.getAllAgentRunners = vi.fn(() => [session.agentRunner]);
+			const resume = worker.resumeAgentSession(
+				session,
+				repo,
+				"s1",
+				manager,
+				"please continue",
+				"",
+				false,
+			);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(
+				worker.runnerAvailabilityStore.listWaiting().map((w: any) => w.id),
+			).toEqual(["session:s1"]);
+			await worker.runnerFailover.waitFor(
+				{
+					kind: "resume",
+					sessionId: "parked",
+					issueId: "issue-p",
+					issueIdentifier: "TEST-9",
+					payload: { promptBody: "parked prompt", repositoryId: "test-repo" },
+				},
+				{},
+			);
+
+			await worker.stop(); // SIGTERM: stops every runner, cancelling the queued start
+			await resume;
+			expect(
+				worker.runnerAvailabilityStore.listWaiting().map((w: any) => w.id),
+			).toEqual(["session:s1", "session:parked"]);
+
+			const w = bootWorker();
+			w.resumeAgentSession = vi.fn().mockResolvedValue(undefined);
+			w.runnerFailover.arm();
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			expect(w.resumeAgentSession).toHaveBeenCalledTimes(2);
+			const prompts = w.resumeAgentSession.mock.calls.map((c: any[]) => c[4]);
+			expect(prompts).toEqual(["please continue", "parked prompt"]);
+		});
+
+		it.each([
+			["a stop signal", (w: any) => w.handleStopSignal(stopWebhook)],
+			[
+				"an unassignment",
+				(w: any) =>
+					w.handleIssueUnassignedWebhook(unassignWebhook).catch(() => {}),
+			],
+			[
+				"a closed issue",
+				(w: any) =>
+					w
+						.handleIssueStateChangeMessage({
+							workItemId: "issue-123",
+							workItemIdentifier: "TEST-123",
+						})
+						.catch(() => {}),
+			],
+		])("N3: %s while stored work is being started cancels that start", async (_name, trigger) => {
+			writeState([startEntry()]);
+			issueDelegate = "cyrus-app";
+			const w = bootWorker();
+			let continueStart!: () => void;
+			let cancelledSeen: boolean | undefined;
+			w.initializeAgentRunner = vi.fn(async () => {
+				await new Promise<void>((r) => {
+					continueStart = r;
+				});
+				// The checkpoint every start passes before it attaches a runner.
+				cancelledSeen = w.isHandoffCancelled("s1");
+			});
+			w.runnerFailover.arm();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(w.initializeAgentRunner).toHaveBeenCalledTimes(1);
+			await trigger(w);
+			continueStart();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(cancelledSeen).toBe(true);
+			expect(w.runnerAvailabilityStore.listWaiting()).toEqual([]);
+			expect(w.handoffs.has("s1")).toBe(false); // nothing left behind
+		});
+
+		it("N7: a Claude start that waits for a full Claude cap does not hold a global slot", async () => {
+			worker.runnerSlots = new SessionSemaphore(2);
+			worker.claudeRunnerSlots = new SessionSemaphore(1);
+			await worker.claudeRunnerSlots.acquire(); // Claude is full
+			const claude = worker.createRunnerForType("claude", {} as any);
+			void claude.startStreaming("waits for a Claude slot");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(worker.runnerSlots.active).toBe(0); // the global slot is still free
+			// Gemini has a free slot of its own and starts at once.
+			const gemini = worker.createRunnerForType("gemini", {} as any);
+			void gemini.start("gemini work");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(geminiRunner.start).toHaveBeenCalledWith("gemini work");
+		});
+
+		it("N2: warm sessions are exempt from the Claude cap (a warm runner would hold its slot for ever)", async () => {
+			process.env.CYRUS_ENABLE_WARM_SESSIONS = "1";
+			try {
+				worker.claudeRunnerSlots = new SessionSemaphore(1);
+				await worker.claudeRunnerSlots.acquire();
+				expect(worker.startWillQueue("claude")).toBe(false);
+				const warm = worker.createRunnerForType("claude", {} as any);
+				void warm.startStreaming("sixth warm session");
+				await vi.advanceTimersByTimeAsync(0);
+				expect(claudeRunner.startStreaming).toHaveBeenCalledWith(
+					"sixth warm session",
+				);
+			} finally {
+				delete process.env.CYRUS_ENABLE_WARM_SESSIONS;
+			}
+		});
+
+		it("N2: a session that only waits for a wakeup it scheduled gives its slots back at the result", async () => {
+			worker.runnerSlots = new SessionSemaphore(5);
+			worker.claudeRunnerSlots = new SessionSemaphore(1);
+			claudeRunner.getPendingWork = vi.fn(() => ({
+				sessionCrons: [{ id: "c1" }],
+				backgroundTasks: [],
+			}));
+			claudeRunner.startStreaming = vi.fn(() => new Promise(() => {}));
+			const runner = worker.createRunnerForType("claude", {} as any);
+			session.agentRunner = runner;
+			void runner.startStreaming("work");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(worker.claudeRunnerSlots.active).toBe(1);
+			await worker.handleClaudeMessage(
+				"s1",
+				{ type: "result", subtype: "success" },
+				repo.id,
+				{ runnerType: "claude", superseded: false },
+			);
+			expect(worker.claudeRunnerSlots.active).toBe(0);
+			expect(worker.runnerSlots.active).toBe(0);
+		});
+
+		it("N2: a finished turn with no pending wakeup keeps its slot", async () => {
+			worker.claudeRunnerSlots = new SessionSemaphore(1);
+			claudeRunner.getPendingWork = vi.fn(() => ({
+				sessionCrons: [],
+				backgroundTasks: [],
+			}));
+			claudeRunner.startStreaming = vi.fn(() => new Promise(() => {}));
+			const runner = worker.createRunnerForType("claude", {} as any);
+			session.agentRunner = runner;
+			void runner.startStreaming("work");
+			await vi.advanceTimersByTimeAsync(0);
+			await worker.handleClaudeMessage(
+				"s1",
+				{ type: "result", subtype: "success" },
+				repo.id,
+				{ runnerType: "claude", superseded: false },
+			);
+			expect(worker.claudeRunnerSlots.active).toBe(1);
+		});
+
+		it("N10: a stop while a resume is under way (no runner running yet) cancels it, with the failover off too", async () => {
+			process.env.CYRUS_RUNNER_FAILOVER = "off";
+			try {
+				const w = bootWorker();
+				w.sessionRepositories.set("s1", repo.id);
+				let releaseFetch!: () => void;
+				w.fetchFullIssueDetails = vi.fn(
+					() =>
+						new Promise((resolve) => {
+							releaseFetch = () =>
+								resolve({
+									id: "issue-123",
+									identifier: "TEST-123",
+									description: "Do the thing",
+								});
+						}),
+				);
+				w.fetchIssueLabels = vi.fn().mockResolvedValue([]);
+				w.savePersistedState = vi.fn().mockResolvedValue(undefined);
+				w.buildAgentRunnerConfig = vi.fn(async () => ({
+					config: {},
+					runnerType: "claude",
+				}));
+				w.determineSystemPromptFromLabels = vi
+					.fn()
+					.mockResolvedValue(undefined);
+				w.gitService.getGitMetadataDirectoriesForWorkspace = vi.fn(() => []);
+				const resume = w.resumeAgentSession(
+					session,
+					repo,
+					"s1",
+					manager,
+					"go on",
+					"",
+					false,
+				);
+				await vi.advanceTimersByTimeAsync(0);
+				await w.handleStopSignal(stopWebhook);
+				expect(manager.requestSessionStop).not.toHaveBeenCalled(); // no runner, no flag
+				releaseFetch();
+				await resume;
+				await vi.advanceTimersByTimeAsync(0);
+				expect(manager.addAgentRunner).not.toHaveBeenCalled();
+				expect(claudeRunner.startStreaming).not.toHaveBeenCalled();
+				expect(w.handoffs.has("s1")).toBe(false);
+			} finally {
+				delete process.env.CYRUS_RUNNER_FAILOVER;
+			}
+		});
+
+		it("N10: with the failover off a prompt for a restored entry that has not started yet is added to it, not started as a second run", async () => {
+			process.env.CYRUS_RUNNER_FAILOVER = "off";
+			try {
+				writeState([
+					startEntry({ kind: "resume", payload: { promptBody: "first" } }),
+				]);
+				const w = bootWorker(); // not armed: the entry is stored, not started
+				w.resumeAgentSession = worker.resumeAgentSession.bind(w);
+				const sess = { ...session, agentRunner: undefined };
+				await w.resumeAgentSession(
+					sess,
+					repo,
+					"s1",
+					manager,
+					"second",
+					"",
+					false,
+				);
+				const entry = w.runnerAvailabilityStore.getWaiting("session:s1");
+				expect(entry.payload.followUps).toEqual([
+					expect.objectContaining({ promptBody: "second" }),
+				]);
+				expect(claudeConfigs).toHaveLength(0);
+			} finally {
+				delete process.env.CYRUS_RUNNER_FAILOVER;
+			}
+		});
+
+		it("N8: a start cancelled before it got a slot resolves without a result and callers do not dereference it", async () => {
+			worker.claudeRunnerSlots = new SessionSemaphore(1);
+			await worker.claudeRunnerSlots.acquire();
+			const runner = worker.createRunnerForType("claude", {} as any);
+			const started = runner.startStreaming("queued");
+			await vi.advanceTimersByTimeAsync(0);
+			runner.stop();
+			await expect(started).resolves.toBeUndefined();
 		});
 	});
 });

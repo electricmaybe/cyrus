@@ -719,6 +719,48 @@ describe("ChatSessionHandler busy follow-up queueing", () => {
 	});
 });
 
+describe("ChatSessionHandler cancelled start (N8)", () => {
+	it("a start cancelled before it got a slot is not a session error and drops the queued reply", async () => {
+		const adapter: ChatPlatformAdapter<TestEvent> = new TestChatAdapter(
+			"cancelled-thread",
+		);
+		vi.spyOn(adapter, "postReply").mockResolvedValue(undefined);
+		const createRunner = vi.fn(
+			() =>
+				({
+					supportsStreamingInput: true,
+					// A stop or shutdown cancelled the queued start: no session info.
+					start: vi.fn().mockResolvedValue(undefined),
+					startStreaming: vi.fn().mockResolvedValue(undefined),
+					stop: vi.fn(),
+					isRunning: vi.fn().mockReturnValue(false),
+					isStreaming: vi.fn().mockReturnValue(false),
+					addStreamMessage: vi.fn(),
+					getMessages: vi.fn().mockReturnValue([]),
+				}) as any,
+		);
+		const handler = new ChatSessionHandler(adapter, {
+			cyrusHome: TEST_CYRUS_CHAT,
+			chatRepositoryProvider: createStaticProvider([]),
+			runnerConfigBuilder: createMockRunnerConfigBuilder(),
+			createRunner,
+			onWebhookStart: vi.fn(),
+			onWebhookEnd: vi.fn(),
+			onStateChange: vi.fn().mockResolvedValue(undefined),
+			onClaudeError: vi.fn(),
+		});
+		const logError = vi.spyOn((handler as any).logger, "error");
+		const clear = vi.spyOn(handler as any, "clearPendingReplies");
+		await handler.handleEvent({
+			eventId: "msg-a",
+			threadKey: "cancelled-thread",
+		} as any);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(logError).not.toHaveBeenCalled(); // no TypeError on `.sessionId`
+		expect(clear).toHaveBeenCalled();
+	});
+});
+
 describe("SlackChatAdapter session initiation", () => {
 	it("treats app_mention as session-initiating", () => {
 		const adapter = new SlackChatAdapter(createStaticProvider([]));

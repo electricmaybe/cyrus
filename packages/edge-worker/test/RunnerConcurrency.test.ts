@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	capRunnerStarts,
 	parseRunnerConcurrency,
+	releaseSlotsWhileIdle,
 	SessionSemaphore,
 } from "../src/RunnerConcurrency.js";
 
@@ -326,5 +327,89 @@ describe("a stop while queued for a slot (R2)", () => {
 		running.startGate.resolve(sessionInfo("r"));
 		await p;
 		expect(semaphore.active).toBe(0);
+	});
+
+	it("N5: an interrupt of a runner that still waits for its slot cancels the queued start", async () => {
+		const semaphore = new SessionSemaphore(1);
+		const holder = stoppable();
+		const warm = stoppable();
+		(warm.runner as unknown as { interrupt: () => Promise<void> }).interrupt =
+			vi.fn().mockResolvedValue(undefined);
+		const holderRun = capRunnerStarts(holder.runner, semaphore);
+		const warmRun = capRunnerStarts(warm.runner, semaphore);
+		const p1 = holderRun.start("one");
+		await settled();
+		const p2 = warmRun.start("two"); // queued
+		await settled();
+		expect(semaphore.waiting).toBe(1);
+		await warmRun.interrupt?.();
+		await expect(p2).resolves.toBeUndefined();
+		expect(semaphore.waiting).toBe(0);
+		holder.startGate.resolve(sessionInfo("1"));
+		await p1;
+		await settled();
+		expect(warm.started).not.toHaveBeenCalled(); // never starts
+	});
+
+	it("N5: an interrupt of a runner that already runs does not cancel it, and a runner without interrupt gets none", async () => {
+		const semaphore = new SessionSemaphore(1);
+		const warm = stoppable();
+		const interrupt = vi.fn().mockResolvedValue(undefined);
+		(warm.runner as unknown as { interrupt: () => Promise<void> }).interrupt =
+			interrupt;
+		const run = capRunnerStarts(warm.runner, semaphore);
+		const p = run.start("go");
+		await settled();
+		await run.interrupt?.();
+		expect(interrupt).toHaveBeenCalledTimes(1);
+		expect(semaphore.active).toBe(1);
+		warm.startGate.resolve(sessionInfo("w"));
+		await p;
+		const plain = capRunnerStarts(stoppable().runner, semaphore);
+		expect(plain.interrupt).toBeUndefined();
+	});
+
+	it("N2: a session that idles gives its slot back once; the end of its start does not release it again", async () => {
+		const semaphore = new SessionSemaphore(1);
+		const idle = stoppable();
+		const next = stoppable();
+		const idleRun = capRunnerStarts(idle.runner, semaphore);
+		const nextRun = capRunnerStarts(next.runner, semaphore);
+		const p1 = idleRun.start("sleeping session");
+		await settled();
+		const p2 = nextRun.start("waiting session");
+		await settled();
+		expect(next.started).not.toHaveBeenCalled();
+		releaseSlotsWhileIdle(idleRun);
+		releaseSlotsWhileIdle(idleRun); // idempotent
+		await settled();
+		expect(next.started).toHaveBeenCalledWith("waiting session");
+		expect(semaphore.active).toBe(1);
+		idle.startGate.resolve(sessionInfo("i")); // the idle session ends later
+		await p1;
+		expect(semaphore.active).toBe(1); // still only the second one
+		next.startGate.resolve(sessionInfo("n"));
+		await p2;
+		expect(semaphore.active).toBe(0);
+	});
+
+	it("N4: the start callback runs when the slot is granted, not while the start waits", async () => {
+		const semaphore = new SessionSemaphore(1);
+		const holder = stoppable();
+		const waiter = stoppable();
+		const onStarting = vi.fn();
+		const holderRun = capRunnerStarts(holder.runner, semaphore);
+		const waiterRun = capRunnerStarts(waiter.runner, semaphore, onStarting);
+		const p1 = holderRun.start("one");
+		await settled();
+		const p2 = waiterRun.start("two");
+		await settled();
+		expect(onStarting).not.toHaveBeenCalled();
+		holder.startGate.resolve(sessionInfo("1"));
+		await p1;
+		await settled();
+		expect(onStarting).toHaveBeenCalledTimes(1);
+		waiter.startGate.resolve(sessionInfo("2"));
+		await p2;
 	});
 });
