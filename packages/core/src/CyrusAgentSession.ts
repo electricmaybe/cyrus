@@ -106,6 +106,16 @@ export interface CyrusAgentSession {
 		commentId?: string;
 		/** Chat sessions: thread position up to which this session has context */
 		lastContextTs?: string;
+		/**
+		 * Set when the session was handed from one runner to another because the
+		 * first hit a usage limit. The session stays on `to` for the rest of its
+		 * life (see RunnerConfigBuilder).
+		 */
+		runnerHandoff?: {
+			from: "claude" | "gemini";
+			to: "claude" | "gemini";
+			at: number;
+		};
 	};
 }
 

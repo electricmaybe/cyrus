@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - Cyrus's default prompts no longer notify or assign people: pull/merge request bodies have no assignee line, Linear summaries and answers write names as plain text instead of mentions, orchestrator sub-issues are delegated to Cyrus with no assignee, and the PR/MR interaction tip is only added when a bot username is configured. ([EM-4375](https://linear.app/electricmaybe/issue/EM-4375))
 
+### Added
+
+- Cyrus now keeps working when the Claude subscription hits its usage limit. The limited session continues on Gemini in the same Linear session and worktree, new sessions start on Gemini, and everything returns to Claude after the reset, with no redeploy. If Gemini is limited too, the work waits and starts automatically at the earlier reset. Set `CYRUS_RUNNER_FAILOVER=off` to disable. See `docs/RUNNER_FAILOVER.md`.
+
 ## [0.2.86] - 2026-11-25
 
 ### Added

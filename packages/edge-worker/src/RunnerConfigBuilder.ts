@@ -404,8 +404,21 @@ export class RunnerConfigBuilder {
 		let modelOverride = runnerSelection.modelOverride;
 		let fallbackModelOverride = runnerSelection.fallbackModelOverride;
 
+		// A session handed over after a usage limit stays on the runner it was
+		// handed to, whatever the labels or stale Claude/Gemini session ids say.
+		const handoff = input.session.metadata?.runnerHandoff;
+		if (handoff) {
+			if (runnerType !== handoff.to) {
+				runnerType = handoff.to;
+				modelOverride = this.runnerSelector.getDefaultModelForRunner(
+					handoff.to,
+				);
+				fallbackModelOverride =
+					this.runnerSelector.getDefaultFallbackModelForRunner(handoff.to);
+			}
+		}
 		// If the labels have changed, and we are resuming a session. Use the existing runner for the session.
-		if (input.session.claudeSessionId && runnerType !== "claude") {
+		else if (input.session.claudeSessionId && runnerType !== "claude") {
 			runnerType = "claude";
 			modelOverride = this.runnerSelector.getDefaultModelForRunner("claude");
 			fallbackModelOverride =

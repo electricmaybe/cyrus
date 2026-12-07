@@ -174,6 +174,16 @@ import { ConfigManager, type RepositoryChanges } from "./ConfigManager.js";
 import { DefaultSkillsDeployer } from "./DefaultSkillsDeployer.js";
 import { DeviceHeartbeat } from "./DeviceHeartbeat.js";
 import { EgressProxy } from "./EgressProxy.js";
+import {
+	RunnerAvailabilityStore,
+	type WaitingWork,
+} from "./failover/RunnerAvailabilityStore.js";
+import {
+	type FailoverHost,
+	formatUtcClock,
+	RunnerFailover,
+	type RunnerOrigin,
+} from "./failover/RunnerFailover.js";
 import { GitHubCiRouter } from "./GitHubCiRouter.js";
 import { GitHubFollowThroughRouter } from "./GitHubFollowThroughRouter.js";
 import { GitService } from "./GitService.js";
@@ -279,6 +289,9 @@ export class EdgeWorker extends EventEmitter {
 	// Extracted service modules
 	private attachmentService: AttachmentService;
 	private runnerSelectionService: RunnerSelectionService;
+	/** Claude <-> Gemini usage-limit failover (see docs/runner-failover.md). */
+	private runnerFailover: RunnerFailover;
+	private runnerAvailabilityStore: RunnerAvailabilityStore;
 	/** Global cap on concurrently executing runner sessions (see maxConcurrentSessions). */
 	private runnerSlots: SessionSemaphore;
 	/** Per-runner cap for Gemini/Antigravity (maxConcurrency: 1 for rolling quota protection). */
@@ -622,6 +635,30 @@ export class EdgeWorker extends EventEmitter {
 			this.config.linearWorkspaces || {},
 		);
 		this.runnerSelectionService = new RunnerSelectionService(this.config);
+		{
+			const marginSeconds = Number(
+				process.env.CYRUS_RUNNER_FAILOVER_MARGIN_SECONDS ?? "120",
+			);
+			this.runnerAvailabilityStore = new RunnerAvailabilityStore({
+				cyrusHome: this.cyrusHome,
+				logger: this.logger,
+				marginMs:
+					Number.isFinite(marginSeconds) && marginSeconds >= 0
+						? marginSeconds * 1000
+						: 120_000,
+			});
+			this.runnerSelectionService.setAvailabilityProvider({
+				isClaudeUnavailable: () =>
+					!this.runnerAvailabilityStore.isAvailable("claude"),
+			});
+			this.runnerFailover = new RunnerFailover({
+				store: this.runnerAvailabilityStore,
+				logger: this.logger,
+				cyrusHome: this.cyrusHome,
+				isEnabled: () => this.runnerSelectionService.isFailoverEnabled(),
+				host: this.createFailoverHost(),
+			});
+		}
 		this.runnerSlots = new SessionSemaphore(
 			this.config.maxConcurrentSessions ?? Number.POSITIVE_INFINITY,
 			(message) => this.logger.info(message),
@@ -728,6 +765,10 @@ export class EdgeWorker extends EventEmitter {
 
 		// Load persisted state for each repository
 		await this.loadPersistedState();
+
+		// Re-arm work that was waiting for a runner before the restart; work
+		// whose time has passed starts right away.
+		this.runnerFailover.arm();
 
 		// Pre-warm the 30 most recent Claude sessions in the background
 		// so their first query after restart has near-zero cold-start latency.
@@ -1285,8 +1326,17 @@ export class EdgeWorker extends EventEmitter {
 			chatRepositoryProvider,
 			runnerConfigBuilder: this.runnerConfigBuilder,
 			createRunner: (config, chatRunnerType) => {
-				const runnerType =
+				let runnerType =
 					chatRunnerType ?? this.runnerSelectionService.getDefaultRunner();
+				// New chat sessions respect Claude's usage limit; an explicit
+				// chat runner choice is left alone.
+				if (
+					!chatRunnerType &&
+					runnerType === "claude" &&
+					this.runnerSelectionService.isClaudeFailoverActive()
+				) {
+					runnerType = "gemini";
+				}
 				return this.createRunnerForType(runnerType, {
 					...config,
 					// Read the current mode for new and resumed chat runners.
@@ -3109,6 +3159,7 @@ ${taskSection}`;
 	 * Stop the edge worker
 	 */
 	async stop(): Promise<void> {
+		this.runnerFailover.dispose();
 		this.deviceHeartbeat.stop();
 		// Stop config file watcher
 		await this.configManager.stop();
@@ -3952,6 +4003,9 @@ ${taskSection}`;
 
 		const issueId = message.workItemId;
 
+		// Closed issues must not start waiting work after a usage-limit reset.
+		this.runnerFailover.removeForIssue(issueId, message.workItemIdentifier);
+
 		// Stop all active sessions for this issue
 		const sessions = this.agentSessionManager.getSessionsByIssueId(issueId);
 		for (const session of sessions) {
@@ -4013,6 +4067,12 @@ ${taskSection}`;
 		}
 
 		const issueId = webhook.notification.issue.id;
+
+		// Unassigned work must not start after a usage-limit reset.
+		this.runnerFailover.removeForIssue(
+			issueId,
+			webhook.notification.issue.identifier,
+		);
 
 		// Get cached repository, with fallback to searching sessions
 		let repository = this.getCachedRepository(issueId);
@@ -5006,6 +5066,8 @@ ${taskSection}`;
 		commentBody?: string | null,
 		baseBranchOverrides?: Map<string, string>,
 		routingMethod?: string,
+		/** True when restarting work that waited for a usage-limit reset. */
+		resumedFromWait = false,
 	): Promise<void> {
 		const sessionId = agentSession.id;
 		const { issue } = agentSession;
@@ -5050,7 +5112,9 @@ ${taskSection}`;
 		const agentSessionManager = this.agentSessionManager;
 
 		// Post instant acknowledgment thought
-		await this.postInstantAcknowledgment(sessionId, linearWorkspaceId);
+		if (!resumedFromWait) {
+			await this.postInstantAcknowledgment(sessionId, linearWorkspaceId);
+		}
 
 		// Create the session using the shared method (pass full repositories array)
 		const sessionData = await this.createCyrusAgentSession(
@@ -5075,6 +5139,30 @@ ${taskSection}`;
 
 		// Fetch labels early (needed for system prompt and runner selection)
 		const labels = await this.fetchIssueLabels(fullIssue);
+
+		// Usage limits: a default choice of Claude already moved to Gemini in
+		// runner selection; work that needs a limited runner waits for the reset.
+		const availabilityPlan = await this.planRunnerAvailability({
+			session,
+			repository: primaryRepo,
+			sessionId,
+			labels,
+			description: fullIssue.description || undefined,
+			isNewSession: true,
+			waitKind: "start",
+			waitPayload: {
+				agentSession,
+				repositoryIds: repositories.map((r) => r.id),
+				linearWorkspaceId,
+				guidance: guidance ?? null,
+				commentBody: commentBody ?? null,
+				baseBranchOverrides: baseBranchOverrides
+					? [...baseBranchOverrides.entries()]
+					: [],
+				routingMethod: routingMethod ?? null,
+			},
+		});
+		if (availabilityPlan.action === "wait") return;
 
 		log.info(`Starting agent session for issue ${fullIssue.identifier}`);
 
@@ -5247,6 +5335,9 @@ ${taskSection}`;
 		log.info(
 			`Received stop signal for agent activity session ${agentSessionId}`,
 		);
+
+		// Work waiting for a usage-limit reset must not start after a stop.
+		this.runnerFailover.removeForSession(agentSessionId);
 
 		// Find the session in the single session manager
 		const foundSession = this.agentSessionManager.getSession(agentSessionId);
@@ -5832,6 +5923,220 @@ ${taskSection}`;
 		);
 	}
 
+	// ---------------------------------------------------------------------
+	// Claude <-> Gemini usage-limit failover (docs/runner-failover.md)
+	// ---------------------------------------------------------------------
+
+	private createFailoverHost(): FailoverHost {
+		return {
+			getSessionInfo: (sessionId) => {
+				const session = this.agentSessionManager.getSession(sessionId);
+				if (!session) return undefined;
+				return {
+					issueId: session.issueContext?.issueId ?? session.issueId,
+					issueIdentifier: session.issueContext?.issueIdentifier,
+					// Mid-session handoff is for Linear issue sessions only.
+					handoffCapable:
+						session.issueContext?.trackerId === "linear" &&
+						this.sessionRepositories.has(sessionId),
+				};
+			},
+			suspendSession: async (sessionId) => {
+				await this.agentSessionManager.prepareForRunnerHandoff(sessionId);
+				this.agentSessionManager.getSession(sessionId)?.agentRunner?.stop();
+			},
+			resumeAfterLimit: async (sessionId) => {
+				const session = this.agentSessionManager.getSession(sessionId);
+				const repoId = this.sessionRepositories.get(sessionId);
+				const repository = repoId ? this.repositories.get(repoId) : undefined;
+				if (!session || !repository) {
+					throw new Error(`Cannot hand over unknown session ${sessionId}`);
+				}
+				await this.resumeAgentSession(
+					session,
+					repository,
+					sessionId,
+					this.agentSessionManager,
+					"",
+					"",
+					false,
+					[],
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					{ afterLimit: true },
+				);
+			},
+			startWaiting: (work) => this.startWaitingWork(work),
+			postNote: (sessionId, text) =>
+				this.agentSessionManager.createThoughtActivity(sessionId, text),
+			postError: (sessionId, text) =>
+				this.agentSessionManager.createErrorActivity(sessionId, text),
+		};
+	}
+
+	/** Start work that waited for a runner (after the reset or a restart). */
+	private async startWaitingWork(work: WaitingWork): Promise<void> {
+		const p = work.payload as Record<string, any>;
+		if (work.kind === "start") {
+			const repositories = ((p.repositoryIds as string[]) ?? [])
+				.map((id) => this.repositories.get(id))
+				.filter((r): r is RepositoryConfig => Boolean(r));
+			if (repositories.length === 0 || !p.agentSession) {
+				this.logger.warn(
+					`Dropping waiting start for session ${work.sessionId}: repository or session data missing`,
+				);
+				this.runnerAvailabilityStore.removeWaiting((w) => w.id === work.id);
+				return;
+			}
+			await this.initializeAgentRunner(
+				p.agentSession,
+				repositories,
+				p.linearWorkspaceId,
+				p.guidance ?? undefined,
+				p.commentBody ?? undefined,
+				new Map<string, string>(p.baseBranchOverrides ?? []),
+				p.routingMethod ?? undefined,
+				true,
+			);
+			return;
+		}
+		const session = this.agentSessionManager.getSession(work.sessionId);
+		const repoId =
+			(p.repositoryId as string | undefined) ??
+			this.sessionRepositories.get(work.sessionId);
+		const repository = repoId ? this.repositories.get(repoId) : undefined;
+		if (!session || !repository) {
+			this.logger.warn(
+				`Dropping waiting resume for session ${work.sessionId}: session or repository is gone`,
+			);
+			this.runnerAvailabilityStore.removeWaiting((w) => w.id === work.id);
+			return;
+		}
+		await this.resumeAgentSession(
+			session,
+			repository,
+			work.sessionId,
+			this.agentSessionManager,
+			p.promptBody ?? "",
+			p.attachmentManifest ?? "",
+			Boolean(p.isNewSession),
+			p.additionalAllowedDirectories ?? [],
+			p.linearWorkspaceId,
+			p.maxTurns,
+			p.commentAuthor,
+			p.commentTimestamp,
+			{ afterLimit: Boolean(p.afterLimit) },
+		);
+	}
+
+	/**
+	 * Decide whether a session may start/continue on the runner it would use,
+	 * must be handed to the other runner, or must wait for a reset.
+	 *
+	 * - New session: runner selection already moves a default choice of Claude
+	 *   to Gemini while Claude is limited; an explicit choice stays and waits.
+	 * - Existing session on a limited runner: handed over to the other runner
+	 *   unless it has an explicit selector for it, or the other is limited too.
+	 */
+	private async planRunnerAvailability(args: {
+		session: CyrusAgentSession;
+		repository: RepositoryConfig;
+		sessionId: string;
+		labels: string[];
+		description?: string;
+		isNewSession: boolean;
+		waitKind: "start" | "resume";
+		waitPayload: Record<string, unknown>;
+	}): Promise<
+		| { action: "proceed" }
+		| { action: "wait" }
+		| { action: "handoff"; to: "claude" | "gemini"; section: string }
+	> {
+		if (!this.runnerFailover.isEnabled()) return { action: "proceed" };
+		const { session, sessionId } = args;
+		const failover = this.runnerFailover;
+		const sel = this.runnerSelectionService.determineRunnerSelection(
+			args.labels,
+			args.description,
+			args.repository.runner || args.repository.defaultProvider,
+		);
+		const handoff = session.metadata?.runnerHandoff;
+		const existing = !args.isNewSession
+			? (handoff?.to ??
+				(session.claudeSessionId
+					? "claude"
+					: session.geminiSessionId
+						? "gemini"
+						: undefined))
+			: undefined;
+		const current: "claude" | "gemini" | undefined = existing
+			? existing
+			: sel.runnerType === "claude" || sel.runnerType === "gemini"
+				? sel.runnerType
+				: undefined;
+		if (!current || !failover.isUnavailable(current)) {
+			return { action: "proceed" };
+		}
+
+		const label = (r: string) => (r === "claude" ? "Claude" : "Gemini");
+		const otherRunner = current === "claude" ? "gemini" : "claude";
+		const explicitCurrent = sel.explicit && sel.runnerType === current;
+
+		if (existing && !explicitCurrent && !failover.isUnavailable(otherRunner)) {
+			// Hand the session over to the other runner.
+			const entry = this.runnerAvailabilityStore.read().unavailable[current];
+			const resetClock = entry ? formatUtcClock(Date.parse(entry.until)) : "";
+			const model =
+				this.runnerSelectionService.getDefaultModelForRunner(otherRunner);
+			session.metadata = {
+				...session.metadata,
+				runnerHandoff: { from: current, to: otherRunner, at: Date.now() },
+			};
+			await this.agentSessionManager.createThoughtActivity(
+				sessionId,
+				`${label(current)} usage limit reached (${entry?.limitName ?? "usage limit"}${resetClock ? `, resets ${resetClock}` : ""}). Continuing on ${label(otherRunner)} (${model}).`,
+			);
+			const tail = this.agentSessionManager.getRecentAssistantText(sessionId);
+			const section = [
+				"<handoff>",
+				`An earlier agent was working on this issue in this same worktree and was stopped by a ${label(current)} usage limit. You are taking over; do not start over.`,
+				"Before changing anything, inspect the current state: run `git status`, `git log`, and the diff against the base branch, and look for an open pull request for this branch. Continue from where the earlier work stopped.",
+				...(tail.length > 0
+					? [
+							"<earlier_agent_recent_messages>",
+							...tail,
+							"</earlier_agent_recent_messages>",
+						]
+					: []),
+				"</handoff>",
+			].join("\n");
+			return { action: "handoff", to: otherRunner, section };
+		}
+
+		// Wait for the reset. Work pinned to one runner waits for that runner;
+		// otherwise it waits for whichever runner comes back first.
+		const bothLimited = !explicitCurrent && failover.isUnavailable(otherRunner);
+		await failover.waitFor(
+			{
+				kind: args.waitKind,
+				sessionId,
+				issueId: session.issueContext?.issueId ?? session.issueId,
+				issueIdentifier: session.issueContext?.issueIdentifier,
+				requiredRunner: bothLimited ? undefined : current,
+				payload: args.waitPayload,
+			},
+			{
+				note: (wakeAt) =>
+					bothLimited
+						? `Claude and Gemini are both at their usage limit. This work continues automatically at about ${formatUtcClock(wakeAt)}.`
+						: `${label(current)} is at its usage limit and this work asks for it. This work continues automatically at about ${formatUtcClock(wakeAt)}.`,
+			},
+		);
+		return { action: "wait" };
+	}
+
 	/**
 	 * Handle Claude messages
 	 */
@@ -5839,8 +6144,41 @@ ${taskSection}`;
 		sessionId: string,
 		message: SDKMessage,
 		_repositoryId: string,
+		origin?: RunnerOrigin,
 	): Promise<void> {
+		if (origin?.superseded) return; // this run was replaced after a usage limit
+		const runner =
+			origin?.runnerType === "claude" || origin?.runnerType === "gemini"
+				? origin.runnerType
+				: undefined;
+		if (runner && this.runnerFailover.isEnabled()) {
+			const verdict = await this.runnerFailover.inspectMessage({
+				sessionId,
+				runner,
+				message,
+				origin: origin as RunnerOrigin,
+			});
+			if (verdict === "swallow") return;
+		}
 		await this.agentSessionManager.handleClaudeMessage(sessionId, message);
+		if (runner && this.runnerFailover.isEnabled()) {
+			await this.runnerFailover.maybeSimulate({
+				sessionId,
+				runner,
+				issueIdentifier:
+					this.agentSessionManager.getSession(sessionId)?.issueContext
+						?.issueIdentifier,
+				message,
+				// Same entry point as real messages.
+				deliver: (m) =>
+					this.handleClaudeMessage(
+						sessionId,
+						m as SDKMessage,
+						_repositoryId,
+						origin,
+					),
+			});
+		}
 	}
 
 	/**
@@ -7214,6 +7552,9 @@ ${input.userComment}
 				resolvedSkillContext,
 			);
 
+		// Identifies this runner run to its message callback, so a run replaced
+		// after a usage limit can be silenced.
+		const runnerOrigin: RunnerOrigin = { superseded: false };
 		const result = this.runnerConfigBuilder.buildIssueConfig({
 			session,
 			repository,
@@ -7260,7 +7601,12 @@ ${input.userComment}
 				this.config.sandbox?.writablePaths,
 			),
 			onMessage: (message: SDKMessage) => {
-				this.handleClaudeMessage(sessionId, message, repository.id);
+				void this.handleClaudeMessage(
+					sessionId,
+					message,
+					repository.id,
+					runnerOrigin,
+				);
 			},
 			onError: (error: Error) => this.handleClaudeError(error),
 			createAskUserQuestionCallback: (sid, wid) =>
@@ -7268,6 +7614,7 @@ ${input.userComment}
 			requireLinearWorkspaceId,
 		});
 
+		runnerOrigin.runnerType = result.runnerType;
 		if (
 			result.runnerType === "claude" &&
 			sessionPlatform === "linear" &&
@@ -7945,6 +8292,8 @@ ${input.userComment}
 		maxTurns?: number,
 		commentAuthor?: string,
 		commentTimestamp?: string,
+		/** afterLimit: re-run a session whose runner just hit a usage limit. */
+		options?: { afterLimit?: boolean },
 	): Promise<void> {
 		const log = this.logger.withContext({ sessionId });
 		// Check for existing runner
@@ -8003,6 +8352,41 @@ ${input.userComment}
 		// Fetch issue labels early to determine runner type
 		const labels = await this.fetchIssueLabels(fullIssue);
 
+		// Usage limits: hand a session over to the other runner, or park the
+		// work until a runner is available again.
+		const availabilityPlan = await this.planRunnerAvailability({
+			session,
+			repository,
+			sessionId,
+			labels,
+			description: fullIssue.description || undefined,
+			isNewSession,
+			waitKind: "resume",
+			waitPayload: {
+				repositoryId: repository.id,
+				promptBody,
+				attachmentManifest,
+				isNewSession,
+				additionalAllowedDirectories,
+				linearWorkspaceId,
+				maxTurns,
+				commentAuthor,
+				commentTimestamp,
+				afterLimit: options?.afterLimit ?? false,
+			},
+		});
+		if (availabilityPlan.action === "wait") return;
+		let handoffSection: string | undefined;
+		if (availabilityPlan.action === "handoff") {
+			// The new runner has no access to the earlier conversation: it gets
+			// the same prompt a new session would, plus the handoff section.
+			isNewSession = true;
+			handoffSection = availabilityPlan.section;
+		} else if (options?.afterLimit && !promptBody) {
+			promptBody =
+				"Continue the work you were doing; a temporary usage limit interrupted you.";
+		}
+
 		// Determine which runner to use based on existing session IDs
 		const hasClaudeSession = !isNewSession && Boolean(session.claudeSessionId);
 		const hasGeminiSession = !isNewSession && Boolean(session.geminiSessionId);
@@ -8010,13 +8394,22 @@ ${input.userComment}
 		const hasCursorSession = !isNewSession && Boolean(session.cursorSessionId);
 		const hasOpenCodeSession =
 			!isNewSession && Boolean(session.opencodeSessionId);
+		// A handed-over session resumes only the runner it was handed to.
+		const handoffTo = session.metadata?.runnerHandoff?.to;
+		const handoffRunnerSessionId = handoffTo
+			? handoffTo === "gemini"
+				? session.geminiSessionId
+				: session.claudeSessionId
+			: undefined;
 		const needsNewSession =
 			isNewSession ||
-			(!hasClaudeSession &&
-				!hasGeminiSession &&
-				!hasCodexSession &&
-				!hasCursorSession &&
-				!hasOpenCodeSession);
+			(handoffTo
+				? !handoffRunnerSessionId
+				: !hasClaudeSession &&
+					!hasGeminiSession &&
+					!hasCodexSession &&
+					!hasCursorSession &&
+					!hasOpenCodeSession);
 
 		// Fetch system prompt based on labels
 
@@ -8053,15 +8446,17 @@ ${input.userComment}
 
 		const resumeSessionId = needsNewSession
 			? undefined
-			: session.claudeSessionId
-				? session.claudeSessionId
-				: session.geminiSessionId
-					? session.geminiSessionId
-					: session.codexSessionId
-						? session.codexSessionId
-						: session.cursorSessionId
-							? session.cursorSessionId
-							: session.opencodeSessionId;
+			: handoffTo
+				? handoffRunnerSessionId
+				: session.claudeSessionId
+					? session.claudeSessionId
+					: session.geminiSessionId
+						? session.geminiSessionId
+						: session.codexSessionId
+							? session.codexSessionId
+							: session.cursorSessionId
+								? session.cursorSessionId
+								: session.opencodeSessionId;
 
 		console.log(
 			`[resumeAgentSession] needsNewSession=${needsNewSession}, resumeSessionId=${resumeSessionId ?? "none"}`,
@@ -8102,7 +8497,7 @@ ${input.userComment}
 		await this.savePersistedState();
 
 		// Prepare the full prompt
-		const fullPrompt = await this.buildSessionPrompt(
+		const basePrompt = await this.buildSessionPrompt(
 			isNewSession,
 			session,
 			fullIssue,
@@ -8112,6 +8507,29 @@ ${input.userComment}
 			commentAuthor,
 			commentTimestamp,
 		);
+		const fullPrompt = handoffSection
+			? `${basePrompt}\n\n${handoffSection}`
+			: basePrompt;
+
+		// A run started after a usage limit is not awaited: start() resolves only
+		// when the whole session ends, and the limit handling must not block on
+		// that. A failure to start is reported on the issue, never swallowed.
+		if (options?.afterLimit) {
+			const started =
+				runner.supportsStreamingInput && runner.startStreaming
+					? runner.startStreaming(fullPrompt)
+					: runner.start(fullPrompt);
+			void started.catch(async (error: unknown) => {
+				log.error(`Failed to start ${runnerType} after usage limit:`, error);
+				await this.agentSessionManager
+					.createErrorActivity(
+						sessionId,
+						`Could not continue on ${runnerType}: ${error instanceof Error ? error.message : String(error)}`,
+					)
+					.catch(() => undefined);
+			});
+			return;
+		}
 
 		// Start session - use streaming mode if supported for ability to add messages later
 		try {
