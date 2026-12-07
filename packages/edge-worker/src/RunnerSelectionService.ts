@@ -23,8 +23,8 @@ export class RunnerSelectionService {
 	 * 3. Fall back to "claude"
 	 */
 	public getDefaultRunner(): RunnerType {
-		if (this.config.defaultRunner) {
-			return this.config.defaultRunner;
+		if (this.config.defaultRunner || this.config.defaultProvider) {
+			return (this.config.defaultRunner || this.config.defaultProvider)!;
 		}
 
 		// Auto-detect from environment: if exactly one runner's API key is set, use it
@@ -32,7 +32,12 @@ export class RunnerSelectionService {
 		if (process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY) {
 			available.push("claude");
 		}
-		if (process.env.GEMINI_API_KEY) {
+		if (
+			process.env.GEMINI_API_KEY ||
+			process.env.CYRUS_GEMINI_PATH === "agy" ||
+			process.env.CYRUS_GEMINI_USE_AGY === "true" ||
+			process.env.CYRUS_GEMINI_USE_AGY === "1"
+		) {
 			available.push("gemini");
 		}
 		if (process.env.OPENAI_API_KEY) {
@@ -59,7 +64,14 @@ export class RunnerSelectionService {
 			);
 		}
 		if (runnerType === "gemini") {
-			return this.config.geminiDefaultModel || "gemini-2.5-pro";
+			const isAgy =
+				process.env.CYRUS_GEMINI_PATH === "agy" ||
+				process.env.CYRUS_GEMINI_USE_AGY === "true" ||
+				process.env.CYRUS_GEMINI_USE_AGY === "1";
+			return (
+				this.config.geminiDefaultModel ||
+				(isAgy ? "gemini-4-neon" : "gemini-2.5-pro")
+			);
 		}
 		if (runnerType === "cursor") {
 			return this.config.cursorDefaultModel || "composer-2";
@@ -85,7 +97,11 @@ export class RunnerSelectionService {
 			);
 		}
 		if (runnerType === "gemini") {
-			return "gemini-2.5-flash";
+			const isAgy =
+				process.env.CYRUS_GEMINI_PATH === "agy" ||
+				process.env.CYRUS_GEMINI_USE_AGY === "true" ||
+				process.env.CYRUS_GEMINI_USE_AGY === "1";
+			return isAgy ? "gemini-4-hydrogen" : "gemini-2.5-flash";
 		}
 		if (runnerType === "codex") {
 			return "gpt-5.2-codex";
@@ -138,6 +154,7 @@ export class RunnerSelectionService {
 	public determineRunnerSelection(
 		labels: string[],
 		issueDescription?: string,
+		repositoryDefaultRunner?: RunnerType,
 	): {
 		runnerType: RunnerType;
 		modelOverride?: string;
@@ -212,6 +229,15 @@ export class RunnerSelectionService {
 				return "sonnet";
 			}
 			if (runnerType === "gemini") {
+				if (normalizedModel.startsWith("gemini-4-neon")) {
+					return "gemini-4-hydrogen";
+				}
+				if (normalizedModel.startsWith("gemini-4-hydrogen")) {
+					return "gemini-4-carbon";
+				}
+				if (normalizedModel.startsWith("gemini-4")) {
+					return "gemini-4-hydrogen";
+				}
 				if (
 					normalizedModel === "gemini-3" ||
 					normalizedModel === "gemini-3-pro" ||
@@ -247,7 +273,9 @@ export class RunnerSelectionService {
 			if (name === "opencode") return "opencode";
 			if (name === "cursor") return "cursor";
 			if (name === "codex" || name === "openai") return "codex";
-			if (name === "gemini") return "gemini";
+			if (name === "gemini" || name === "antigravity" || name === "agy") {
+				return "gemini";
+			}
 			if (name === "claude") return "claude";
 			return undefined;
 		};
@@ -267,7 +295,11 @@ export class RunnerSelectionService {
 			) {
 				return "codex";
 			}
-			if (lowercaseLabels.includes("gemini")) {
+			if (
+				lowercaseLabels.includes("gemini") ||
+				lowercaseLabels.includes("antigravity") ||
+				lowercaseLabels.includes("agy")
+			) {
 				return "gemini";
 			}
 			if (lowercaseLabels.includes("claude")) {
@@ -330,6 +362,12 @@ export class RunnerSelectionService {
 			) {
 				return "gemini-3-pro-preview";
 			}
+			const gemini4Label = lowercaseLabels.find((label) =>
+				/^gemini-(4|3\.[678])-[a-z0-9.-]+$/i.test(label),
+			);
+			if (gemini4Label) {
+				return gemini4Label;
+			}
 
 			if (lowercaseLabels.includes("fable")) return "fable";
 			if (lowercaseLabels.includes("opus")) return "opus";
@@ -356,6 +394,7 @@ export class RunnerSelectionService {
 			providerModelFromLabels?.runnerType ||
 			resolvedAgentFromLabels ||
 			inferRunnerFromModel(explicitModel) ||
+			repositoryDefaultRunner ||
 			this.getDefaultRunner();
 
 		// If an explicit agent conflicts with model's implied runner, keep the agent and reset model.

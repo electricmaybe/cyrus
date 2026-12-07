@@ -59,6 +59,7 @@ export interface IRunnerSelector {
 	determineRunnerSelection(
 		labels: string[],
 		issueDescription?: string,
+		repositoryDefaultRunner?: RunnerType,
 	): {
 		runnerType: RunnerType;
 		modelOverride?: string;
@@ -397,6 +398,7 @@ export class RunnerConfigBuilder {
 		const runnerSelection = this.runnerSelector.determineRunnerSelection(
 			input.labels || [],
 			input.issueDescription,
+			input.repository.runner || input.repository.defaultProvider,
 		);
 		let runnerType = runnerSelection.runnerType;
 		let modelOverride = runnerSelection.modelOverride;
@@ -439,6 +441,7 @@ export class RunnerConfigBuilder {
 		const finalModel =
 			modelOverride ||
 			input.repository.model ||
+			input.repository.defaultModel ||
 			this.runnerSelector.getDefaultModelForRunner(runnerType);
 
 		const resolvedWorkspaceId =

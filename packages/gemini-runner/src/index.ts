@@ -28,6 +28,12 @@
 
 // Adapter functions
 export {
+	agyCreateAssistantTextMessage,
+	agyCreateToolResultMessage,
+	agyCreateToolUseMessage,
+	agyInitToSDKMessage,
+	agyResultToSDKMessage,
+	agyToolOutputToString,
 	createUserMessage,
 	extractSessionId,
 	geminiEventToSDKMessage,
@@ -40,6 +46,11 @@ export { GeminiRunner } from "./GeminiRunner.js";
 export { SimpleGeminiRunner } from "./SimpleGeminiRunner.js";
 // Zod schemas and validation utilities
 export {
+	// Antigravity (`agy`) stream schemas
+	AgyInitEventSchema,
+	AgyResultEventSchema,
+	AgyStepUpdateEventSchema,
+	AgyStreamEventSchema,
 	// Parsing utilities
 	extractToolNameFromId,
 	// Event schemas
@@ -99,6 +110,7 @@ export {
 	SearchFileContentParametersSchema,
 	SearchFileContentToolResultSchema,
 	SearchFileContentToolUseEventSchema,
+	safeParseAgyStreamEvent,
 	safeParseGeminiStreamEvent,
 	TodoItemSchema,
 	UnknownToolUseEventSchema,
@@ -111,13 +123,16 @@ export {
 } from "./schemas.js";
 // Settings generator utilities (for MCP configuration)
 export {
+	type AgyMcpServerConfig,
 	autoDetectMcpConfig,
 	backupGeminiSettings,
+	convertToAgyMcpConfig,
 	convertToGeminiMcpConfig,
 	deleteGeminiSettings,
 	type GeminiSettingsOptions,
 	loadMcpConfigFromPaths,
 	restoreGeminiSettings,
+	setupAgyMcpConfig,
 	setupGeminiSettings,
 	writeGeminiSettings,
 } from "./settingsGenerator.js";

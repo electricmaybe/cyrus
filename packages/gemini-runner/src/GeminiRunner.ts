@@ -1,21 +1,37 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { createWriteStream, mkdirSync, type WriteStream } from "node:fs";
-import { join } from "node:path";
+import {
+	createWriteStream,
+	mkdirSync,
+	readFileSync,
+	type WriteStream,
+} from "node:fs";
+import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
 	type IAgentRunner,
 	type IMessageFormatter,
+	type McpServerConfig,
 	type SDKAssistantMessage,
 	type SDKMessage,
 	type SDKResultMessage,
 	type SDKUserMessage,
 	StreamingPrompt,
 } from "cyrus-core";
-import { extractSessionId, geminiEventToSDKMessage } from "./adapters.js";
+import {
+	agyCreateAssistantTextMessage,
+	agyCreateToolResultMessage,
+	agyCreateToolUseMessage,
+	agyInitToSDKMessage,
+	agyResultToSDKMessage,
+	extractSessionId,
+	geminiEventToSDKMessage,
+} from "./adapters.js";
 import { GeminiMessageFormatter } from "./formatter.js";
 import {
+	type AgyStreamEvent,
 	type GeminiStreamEvent,
+	safeParseAgyStreamEvent,
 	safeParseGeminiStreamEvent,
 } from "./schemas.js";
 import {
@@ -23,6 +39,7 @@ import {
 	convertToGeminiMcpConfig,
 	type GeminiSettingsOptions,
 	loadMcpConfigFromPaths,
+	setupAgyMcpConfig,
 	setupGeminiSettings,
 } from "./settingsGenerator.js";
 import { SystemPromptManager } from "./systemPromptManager.js";
@@ -106,6 +123,13 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 	private readlineInterface: ReturnType<typeof createInterface> | null = null;
 	// Deferred result message to emit after loop completes
 	private pendingResultMessage: SDKMessage | null = null;
+	// Antigravity (`agy`) CLI mode state
+	private isAgyMode = false;
+	private agyEmittedToolUseSteps = new Set<number>();
+	private agyEmittedToolResultSteps = new Set<number>();
+	private agyStepTexts = new Map<number, string>();
+	private agyLastError: string | null = null;
+	private agyStderrTail: string[] = [];
 
 	constructor(config: GeminiRunnerConfig) {
 		super();
@@ -151,10 +175,13 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 
 		// Write to stdin if process is running
 		if (this.process?.stdin && !this.process.stdin.destroyed) {
+			const payload = this.isAgyMode
+				? JSON.stringify({ event: "user", message: { content } })
+				: content;
 			console.log(
-				`[GeminiRunner] Writing to stdin (${content.length} chars): ${content.substring(0, 100)}...`,
+				`[GeminiRunner] Writing to stdin (${payload.length} chars): ${payload.substring(0, 100)}...`,
 			);
-			this.process.stdin.write(`${content}\n`);
+			this.process.stdin.write(`${payload}\n`);
 		} else {
 			console.log(
 				`[GeminiRunner] Cannot write to stdin - process stdin is ${this.process?.stdin ? "destroyed" : "null"}`,
@@ -225,51 +252,81 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 		// Set up logging (initial setup without session ID)
 		this.setupLogging();
 
-		// Reset messages array
+		// Reset messages array and agy state
 		this.messages = [];
+		this.agyEmittedToolUseSteps.clear();
+		this.agyEmittedToolResultSteps.clear();
+		this.agyStepTexts.clear();
+		this.agyLastError = null;
+		this.agyStderrTail = [];
 
-		// Build MCP servers configuration
-		const mcpServers = this.buildMcpServers();
+		const geminiPath =
+			this.config.geminiPath || process.env.CYRUS_GEMINI_PATH || "gemini";
+		const isAgy =
+			this.config.useAgy ??
+			(basename(geminiPath) === "agy" ||
+				process.env.CYRUS_GEMINI_USE_AGY === "true" ||
+				process.env.CYRUS_GEMINI_USE_AGY === "1");
+		this.isAgyMode = isAgy;
 
-		// Setup Gemini settings with MCP servers and maxTurns
-		const settingsOptions: GeminiSettingsOptions = {};
+		if (isAgy) {
+			const rawMcpServers = this.loadRawMcpServers();
+			if (Object.keys(rawMcpServers).length > 0) {
+				this.settingsCleanup = setupAgyMcpConfig(rawMcpServers);
+			}
+		} else {
+			// Build MCP servers configuration
+			const mcpServers = this.buildMcpServers();
 
-		if (this.config.maxTurns) {
-			settingsOptions.maxSessionTurns = this.config.maxTurns;
-		}
+			// Setup Gemini settings with MCP servers and maxTurns
+			const settingsOptions: GeminiSettingsOptions = {};
 
-		if (Object.keys(mcpServers).length > 0) {
-			settingsOptions.mcpServers = mcpServers;
-		}
+			if (this.config.maxTurns) {
+				settingsOptions.maxSessionTurns = this.config.maxTurns;
+			}
 
-		if (this.config.allowMCPServers) {
-			settingsOptions.allowMCPServers = this.config.allowMCPServers;
-		}
+			if (Object.keys(mcpServers).length > 0) {
+				settingsOptions.mcpServers = mcpServers;
+			}
 
-		if (this.config.excludeMCPServers) {
-			settingsOptions.excludeMCPServers = this.config.excludeMCPServers;
-		}
+			if (this.config.allowMCPServers) {
+				settingsOptions.allowMCPServers = this.config.allowMCPServers;
+			}
 
-		// Only setup settings if we have something to configure
-		if (Object.keys(settingsOptions).length > 0) {
-			// Use project-scoped .gemini/settings.json when a working directory is set.
-			this.settingsCleanup = setupGeminiSettings(
-				settingsOptions,
-				this.config.workingDirectory,
-			);
+			if (this.config.excludeMCPServers) {
+				settingsOptions.excludeMCPServers = this.config.excludeMCPServers;
+			}
+
+			// Only setup settings if we have something to configure
+			if (Object.keys(settingsOptions).length > 0) {
+				// Use project-scoped .gemini/settings.json when a working directory is set.
+				this.settingsCleanup = setupGeminiSettings(
+					settingsOptions,
+					this.config.workingDirectory,
+				);
+			}
 		}
 
 		try {
-			// Build Gemini CLI command
-			const geminiPath = this.config.geminiPath || "gemini";
 			const args: string[] = ["--output-format", "stream-json"];
 
 			// Add model if specified
 			if (this.config.model) {
 				args.push("--model", this.config.model);
 			} else {
-				// Default to gemini-2.5-pro
-				args.push("--model", "gemini-2.5-pro");
+				args.push("--model", isAgy ? "gemini-4-neon" : "gemini-2.5-pro");
+			}
+
+			// Add effort flag for agy if specified
+			if (isAgy) {
+				const effort =
+					this.config.effort ||
+					(process.env.CYRUS_GEMINI_EFFORT as
+						| GeminiRunnerConfig["effort"]
+						| undefined);
+				if (effort) {
+					args.push("--effort", effort);
+				}
 			}
 
 			// Add resume session flag if provided
@@ -280,52 +337,43 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 				);
 			}
 
-			// This will be added in the future
-			// Add auto-approve flags
-			// if (this.config.autoApprove) {
-			// 	args.push("--yolo");
-			// }
-			args.push("--yolo");
-
-			if (this.config.approvalMode) {
-				args.push("--approval-mode", this.config.approvalMode);
-			}
-
-			// Add debug flag
-			if (this.config.debug) {
-				args.push("--debug");
-			}
-
-			// Add include-directories flag if specified
-			if (
-				this.config.allowedDirectories &&
-				this.config.allowedDirectories.length > 0
-			) {
-				args.push(
-					"--include-directories",
-					this.config.allowedDirectories.join(","),
-				);
-			}
-
-			// Handle prompt mode
-			let useStdin = false;
-			let fullStreamingPrompt: string | undefined;
-			if (stringPrompt !== null && stringPrompt !== undefined) {
-				console.log(
-					`[GeminiRunner] Starting with string prompt length: ${stringPrompt.length} characters`,
-				);
-				args.push("-p");
-				args.push(stringPrompt);
+			if (isAgy) {
+				args.push("--dangerously-skip-permissions");
+				if (
+					this.config.allowedDirectories &&
+					this.config.allowedDirectories.length > 0
+				) {
+					for (const dir of this.config.allowedDirectories) {
+						args.push("--add-dir", dir);
+					}
+				}
 			} else {
-				// Streaming mode - use stdin
-				fullStreamingPrompt = streamingInitialPrompt || undefined;
-				console.log(`[GeminiRunner] Starting with streaming prompt`);
-				this.streamingPrompt = new StreamingPrompt(null, fullStreamingPrompt);
-				useStdin = true;
+				args.push("--yolo");
+
+				if (this.config.approvalMode) {
+					args.push("--approval-mode", this.config.approvalMode);
+				}
+
+				// Add debug flag
+				if (this.config.debug) {
+					args.push("--debug");
+				}
+
+				// Add include-directories flag if specified
+				if (
+					this.config.allowedDirectories &&
+					this.config.allowedDirectories.length > 0
+				) {
+					args.push(
+						"--include-directories",
+						this.config.allowedDirectories.join(","),
+					);
+				}
 			}
 
-			// Prepare environment variables for Gemini CLI
+			// Prepare environment variables and optional system prompt
 			const geminiEnv = { ...process.env };
+			let systemPromptPrefix = "";
 
 			if (this.config.appendSystemPrompt) {
 				try {
@@ -333,7 +381,13 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 						await this.systemPromptManager.prepareSystemPrompt(
 							this.config.appendSystemPrompt,
 						);
-					geminiEnv.GEMINI_SYSTEM_MD = systemPromptPath;
+					if (isAgy) {
+						if (!this.config.resumeSessionId) {
+							systemPromptPrefix = `<system_instructions>\n${readFileSync(systemPromptPath, "utf8")}\n</system_instructions>\n\n`;
+						}
+					} else {
+						geminiEnv.GEMINI_SYSTEM_MD = systemPromptPath;
+					}
 					console.log(
 						`[GeminiRunner] Prepared system prompt at: ${systemPromptPath}`,
 					);
@@ -345,31 +399,53 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 				}
 			}
 
-			// Spawn Gemini CLI process
-			console.log(`[GeminiRunner] Spawning: ${geminiPath} ${args.join(" ")}`);
+			// Handle prompt mode
+			let useStdin = false;
+			let fullStreamingPrompt: string | undefined;
+			if (stringPrompt !== null && stringPrompt !== undefined) {
+				const effectivePrompt = systemPromptPrefix
+					? `${systemPromptPrefix}${stringPrompt}`
+					: stringPrompt;
+				console.log(
+					`[GeminiRunner] Starting with string prompt length: ${effectivePrompt.length} characters`,
+				);
+				args.push("-p", effectivePrompt);
+			} else {
+				// Streaming mode - use stdin
+				fullStreamingPrompt = streamingInitialPrompt
+					? systemPromptPrefix
+						? `${systemPromptPrefix}${streamingInitialPrompt}`
+						: streamingInitialPrompt
+					: undefined;
+				if (isAgy) {
+					args.push("--input-format", "stream-json");
+				}
+				console.log(`[GeminiRunner] Starting with streaming prompt`);
+				this.streamingPrompt = new StreamingPrompt(null, fullStreamingPrompt);
+				useStdin = true;
+			}
+
+			// Spawn CLI process
+			console.log(
+				`[GeminiRunner] Spawning: ${geminiPath} ${args.map((a) => (a.length > 120 ? `${a.slice(0, 120)}...` : a)).join(" ")}`,
+			);
 			this.process = spawn(geminiPath, args, {
 				cwd: this.config.workingDirectory,
 				stdio: useStdin ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
 				env: geminiEnv,
 			});
 
-			// IMPORTANT: Write initial streaming prompt to stdin immediately after spawn
-			// This prevents gemini from hanging waiting for input.
-			//
-			// How gemini-cli stdin works (from packages/cli/src/utils/readStdin.ts):
-			// 1. Has a 500ms timeout - if NO data arrives, assumes nothing is piped and returns empty
-			// 2. Once data arrives, timeout is canceled and it waits for stdin to close ('end' event)
-			// 3. Continues reading chunks as they arrive until stdin closes
-			//
-			// Therefore:
-			// - We MUST write initial prompt immediately to cancel the 500ms timeout
-			// - We MUST NOT close stdin here - keep it open for addStreamMessage() calls
-			// - stdin.end() is called later in completeStream() when all messages are sent
 			if (useStdin && fullStreamingPrompt && this.process.stdin) {
+				const payload = isAgy
+					? JSON.stringify({
+							event: "user",
+							message: { content: fullStreamingPrompt },
+						})
+					: fullStreamingPrompt;
 				console.log(
-					`[GeminiRunner] Writing initial streaming prompt to stdin (${fullStreamingPrompt.length} chars): ${fullStreamingPrompt.substring(0, 150)}...`,
+					`[GeminiRunner] Writing initial streaming prompt to stdin (${payload.length} chars)`,
 				);
-				this.process.stdin.write(`${fullStreamingPrompt}\n`);
+				this.process.stdin.write(`${payload}\n`);
 			} else if (useStdin) {
 				console.log(
 					`[GeminiRunner] Cannot write initial prompt - fullStreamingPrompt=${!!fullStreamingPrompt}, stdin=${!!this.process.stdin}`,
@@ -384,10 +460,17 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 
 			// Process each line as a JSON event with Zod validation
 			this.readlineInterface.on("line", (line: string) => {
+				if (isAgy) {
+					const agyEvent = safeParseAgyStreamEvent(line);
+					if (agyEvent) {
+						this.processAgyStreamEvent(agyEvent);
+						return;
+					}
+				}
 				const event = safeParseGeminiStreamEvent(line);
 				if (event) {
 					this.processStreamEvent(event);
-				} else {
+				} else if (line.trim()) {
 					console.error(
 						"[GeminiRunner] Failed to parse/validate JSON event:",
 						line,
@@ -397,7 +480,18 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 
 			// Handle stderr
 			this.process.stderr?.on("data", (data: Buffer) => {
-				console.error("[GeminiRunner] stderr:", data.toString());
+				const text = data.toString();
+				console.error("[GeminiRunner] stderr:", text);
+				if (isAgy) {
+					for (const line of text.split(/\r?\n/)) {
+						const trimmed = line.trim();
+						if (!trimmed) continue;
+						this.agyStderrTail.push(trimmed);
+						if (this.agyStderrTail.length > 10) {
+							this.agyStderrTail.shift();
+						}
+					}
+				}
 			});
 
 			// Wait for process to complete
@@ -412,7 +506,15 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 					if (code === 0) {
 						resolve();
 					} else {
-						reject(new Error(`Gemini CLI exited with code ${code}`));
+						const detail =
+							this.agyLastError ||
+							(this.agyStderrTail.length > 0
+								? this.agyStderrTail.join(" | ")
+								: "");
+						const prefix = isAgy
+							? `Antigravity CLI exited with code ${code}`
+							: `Gemini CLI exited with code ${code}`;
+						reject(new Error(detail ? `${prefix}: ${detail}` : prefix));
 					}
 				});
 
@@ -520,6 +622,107 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 		}
 
 		return this.sessionInfo;
+	}
+
+	private processAgyStreamEvent(event: AgyStreamEvent): void {
+		console.log(
+			`[GeminiRunner] Agy stream event: ${event.event}`,
+			JSON.stringify(event).substring(0, 200),
+		);
+
+		if (event.event === "init") {
+			const sessionId = event.conversation_id;
+			if (sessionId && !this.sessionInfo?.sessionId) {
+				this.sessionInfo!.sessionId = sessionId;
+				console.log(`[GeminiRunner] Agy session ID assigned: ${sessionId}`);
+				this.setupLogging();
+			}
+			const initMsg = agyInitToSDKMessage(event, this.config.model);
+			this.emitMessage(initMsg);
+			return;
+		}
+
+		if (event.event === "step_update") {
+			const step = event.step_update;
+			const sessionId =
+				step.conversation_id || this.sessionInfo?.sessionId || null;
+
+			if (step.step_type === "agent_response") {
+				if (step.text_delta) {
+					const prev = this.agyStepTexts.get(step.step_index) || "";
+					this.agyStepTexts.set(step.step_index, prev + step.text_delta);
+				}
+				if (step.state === "DONE") {
+					const fullText = this.agyStepTexts.get(step.step_index) || "";
+					this.agyStepTexts.delete(step.step_index);
+					if (fullText.trim()) {
+						const assistantMsg = agyCreateAssistantTextMessage(
+							fullText,
+							sessionId,
+						);
+						this.lastAssistantMessage = assistantMsg;
+						this.emitMessage(assistantMsg);
+					}
+				}
+				return;
+			}
+
+			if (step.step_type === "tool") {
+				const toolName =
+					step.tool_info?.name || step.tool_name || "unknown_tool";
+				const toolId = `agy-${step.step_index}-${toolName}`;
+				if (!this.agyEmittedToolUseSteps.has(step.step_index)) {
+					this.agyEmittedToolUseSteps.add(step.step_index);
+					const toolUseMsg = agyCreateToolUseMessage(
+						toolId,
+						toolName,
+						step.tool_info?.parameters || {},
+						sessionId,
+					);
+					this.lastAssistantMessage = toolUseMsg;
+					this.emitMessage(toolUseMsg);
+				}
+				if (
+					step.state === "DONE" &&
+					!this.agyEmittedToolResultSteps.has(step.step_index)
+				) {
+					this.agyEmittedToolResultSteps.add(step.step_index);
+					const toolResultMsg = agyCreateToolResultMessage(
+						toolId,
+						step.tool_info?.output,
+						step.tool_info?.error,
+						sessionId,
+					);
+					this.emitMessage(toolResultMsg);
+				}
+				return;
+			}
+			return;
+		}
+
+		if (event.event === "result") {
+			// Flush any unemitted agent_response text if DONE wasn't sent
+			const sessionId =
+				event.result.conversation_id || this.sessionInfo?.sessionId || null;
+			for (const [stepIndex, text] of this.agyStepTexts.entries()) {
+				this.agyStepTexts.delete(stepIndex);
+				if (text.trim()) {
+					const assistantMsg = agyCreateAssistantTextMessage(text, sessionId);
+					this.lastAssistantMessage = assistantMsg;
+					this.emitMessage(assistantMsg);
+				}
+			}
+
+			if (event.result.status !== "SUCCESS" && event.result.error) {
+				this.agyLastError = event.result.error;
+			}
+
+			this.pendingResultMessage = agyResultToSDKMessage(
+				event,
+				sessionId,
+				this.lastAssistantMessage,
+			);
+		}
 	}
 
 	/**
@@ -763,6 +966,26 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 	 *
 	 * @returns Record of MCP server name to GeminiMcpServerConfig
 	 */
+	private loadRawMcpServers(): Record<string, McpServerConfig> {
+		const configPaths: string[] = [];
+		const autoDetectedPath = autoDetectMcpConfig(this.config.workingDirectory);
+		if (autoDetectedPath) {
+			configPaths.push(autoDetectedPath);
+		}
+		if (this.config.mcpConfigPath) {
+			const explicitPaths = Array.isArray(this.config.mcpConfigPath)
+				? this.config.mcpConfigPath
+				: [this.config.mcpConfigPath];
+			configPaths.push(...explicitPaths);
+		}
+		const fileBasedServers = loadMcpConfigFromPaths(
+			configPaths.length > 0 ? configPaths : undefined,
+		);
+		return this.config.mcpConfig
+			? { ...fileBasedServers, ...this.config.mcpConfig }
+			: fileBasedServers;
+	}
+
 	private buildMcpServers(): Record<string, GeminiMcpServerConfig> {
 		const geminiMcpServers: Record<string, GeminiMcpServerConfig> = {};
 

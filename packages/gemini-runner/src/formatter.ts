@@ -192,15 +192,23 @@ export class GeminiMessageFormatter implements IMessageFormatter {
 
 		try {
 			switch (toolName) {
-				// Gemini tool names
+				// Gemini & Antigravity (agy) tool names
+				case "run_command": {
+					const command = getString(toolInput, "CommandLine");
+					if (command) return command;
+					break;
+				}
 				case "run_shell_command": {
 					// Show command only
 					const command = getString(toolInput, "command");
 					return command || JSON.stringify(toolInput);
 				}
 
-				case "read_file": {
-					const filePath = getString(toolInput, "file_path");
+				case "read_file":
+				case "view_file": {
+					const filePath =
+						getString(toolInput, "file_path") ||
+						getString(toolInput, "AbsolutePath");
 					if (filePath) {
 						let param = filePath;
 						const offset = getNumber(toolInput, "offset");
@@ -215,20 +223,29 @@ export class GeminiMessageFormatter implements IMessageFormatter {
 					break;
 				}
 
-				case "write_file": {
-					const filePath = getString(toolInput, "file_path");
+				case "write_file":
+				case "write_to_file": {
+					const filePath =
+						getString(toolInput, "file_path") ||
+						getString(toolInput, "TargetFile");
 					if (filePath) {
 						return filePath;
 					}
 					break;
 				}
 
-				case "replace": {
-					// Gemini's replace tool has instruction and file_path
-					const filePath = getString(toolInput, "file_path");
+				case "replace":
+				case "replace_file_content":
+				case "multi_replace_file_content": {
+					// Gemini's replace tool has instruction and file_path; agy uses TargetFile
+					const filePath =
+						getString(toolInput, "file_path") ||
+						getString(toolInput, "TargetFile");
 					if (filePath) {
 						let param = filePath;
-						const instruction = getString(toolInput, "instruction");
+						const instruction =
+							getString(toolInput, "instruction") ||
+							getString(toolInput, "Instruction");
 						if (instruction) {
 							param += ` - ${instruction.substring(0, 50)}${instruction.length > 50 ? "..." : ""}`;
 						}
@@ -237,11 +254,15 @@ export class GeminiMessageFormatter implements IMessageFormatter {
 					break;
 				}
 
-				case "search_file_content": {
-					const pattern = getString(toolInput, "pattern");
+				case "search_file_content":
+				case "grep_search": {
+					const pattern =
+						getString(toolInput, "pattern") || getString(toolInput, "Query");
 					if (pattern) {
 						let param = `Pattern: \`${pattern}\``;
-						const path = getString(toolInput, "path");
+						const path =
+							getString(toolInput, "path") ||
+							getString(toolInput, "SearchPath");
 						if (path) {
 							param += ` in ${path}`;
 						}
@@ -254,8 +275,20 @@ export class GeminiMessageFormatter implements IMessageFormatter {
 					break;
 				}
 
-				case "list_directory": {
-					const dirPath = getString(toolInput, "dir_path");
+				case "find_by_name": {
+					const pattern = getString(toolInput, "Pattern");
+					const dir = getString(toolInput, "SearchDirectory");
+					if (pattern) {
+						return dir ? `${pattern} in ${dir}` : pattern;
+					}
+					break;
+				}
+
+				case "list_directory":
+				case "list_dir": {
+					const dirPath =
+						getString(toolInput, "dir_path") ||
+						getString(toolInput, "DirectoryPath");
 					if (dirPath) {
 						return dirPath;
 					}

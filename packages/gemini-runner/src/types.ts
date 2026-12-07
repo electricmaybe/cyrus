@@ -56,6 +56,10 @@ export interface GeminiMcpServerConfig {
 
 // Re-export event types from schemas (derived from Zod schemas)
 export type {
+	AgyInitEvent,
+	AgyResultEvent,
+	AgyStepUpdateEvent,
+	AgyStreamEvent,
 	GeminiErrorEvent,
 	GeminiInitEvent,
 	GeminiMessageEvent,
@@ -92,6 +96,11 @@ export type {
 } from "./schemas.js";
 // Re-export schemas for runtime validation
 export {
+	// Antigravity (`agy`) stream schemas
+	AgyInitEventSchema,
+	AgyResultEventSchema,
+	AgyStepUpdateEventSchema,
+	AgyStreamEventSchema,
 	// Parsing utilities
 	extractToolNameFromId,
 	// Event schemas
@@ -151,6 +160,7 @@ export {
 	SearchFileContentParametersSchema,
 	SearchFileContentToolResultSchema,
 	SearchFileContentToolUseEventSchema,
+	safeParseAgyStreamEvent,
 	safeParseGeminiStreamEvent,
 	TodoItemSchema,
 	UnknownToolUseEventSchema,
@@ -191,9 +201,13 @@ export type { McpServerConfig };
  * ```
  */
 export interface GeminiRunnerConfig extends AgentRunnerConfig {
-	/** Path to gemini CLI binary (defaults to 'gemini' in PATH) */
+	/** Path to gemini / agy CLI binary (defaults to CYRUS_GEMINI_PATH or 'gemini') */
 	geminiPath?: string;
-	/** Whether to auto-approve all actions (--yolo flag) */
+	/** Run via Antigravity CLI (`agy`) instead of legacy `gemini` CLI */
+	useAgy?: boolean;
+	/** Reasoning effort for Antigravity CLI (`agy --effort`) */
+	effort?: "low" | "medium" | "high" | "xhigh" | "max";
+	/** Whether to auto-approve all actions (--yolo / --dangerously-skip-permissions) */
 	autoApprove?: boolean;
 	/** Approval mode for tool use */
 	approvalMode?: "auto_edit" | "auto" | "manual";

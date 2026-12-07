@@ -388,7 +388,10 @@ export const RepositoryConfigSchema = z.object({
 	disallowedTools: z.array(z.string()).optional(),
 	mcpConfigPath: z.union([z.string(), z.array(z.string())]).optional(),
 	appendInstruction: z.string().optional(),
+	runner: RunnerTypeSchema.optional(),
+	defaultProvider: RunnerTypeSchema.optional(),
 	model: z.string().optional(),
+	defaultModel: z.string().optional(),
 	fallbackModel: z.string().optional(),
 
 	// Label-based system prompt configuration
@@ -470,6 +473,9 @@ export const EdgeConfigSchema = z.object({
 	 * otherwise falls back to "claude".
 	 */
 	defaultRunner: RunnerTypeSchema.optional(),
+
+	/** Alias for defaultRunner in config.json */
+	defaultProvider: RunnerTypeSchema.optional(),
 
 	/**
 	 * @deprecated Use claudeDefaultModel instead.

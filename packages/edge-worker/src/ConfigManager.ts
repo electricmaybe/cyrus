@@ -45,6 +45,7 @@ const RELOAD_MERGED_KEYS = [
 	"opencode",
 	"inferOpenCodeRunnerFromProviderModel",
 	"defaultRunner",
+	"defaultProvider",
 	"promptDefaults",
 	"defaultModel",
 	"defaultFallbackModel",
@@ -343,7 +344,12 @@ export class ConfigManager extends EventEmitter {
 				inferOpenCodeRunnerFromProviderModel:
 					parsedConfig.inferOpenCodeRunnerFromProviderModel ??
 					this.config.inferOpenCodeRunnerFromProviderModel,
-				defaultRunner: parsedConfig.defaultRunner || this.config.defaultRunner,
+				defaultRunner:
+					parsedConfig.defaultRunner ||
+					parsedConfig.defaultProvider ||
+					this.config.defaultRunner,
+				defaultProvider:
+					parsedConfig.defaultProvider || this.config.defaultProvider,
 				promptDefaults:
 					parsedConfig.promptDefaults || this.config.promptDefaults,
 				// Preserve legacy fields while rolling out new config keys.

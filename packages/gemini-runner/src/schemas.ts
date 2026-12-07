@@ -751,6 +751,115 @@ export function safeParseGeminiStreamEvent(
 	}
 }
 
+// ============================================================================
+// Antigravity CLI (`agy --output-format stream-json`) Schemas
+// ============================================================================
+
+export const AgyInitEventSchema = z
+	.object({
+		event: z.literal("init"),
+		conversation_id: z.string(),
+		init: z
+			.object({
+				cwd: z.string().optional(),
+				tools: z.array(z.string()).optional(),
+				permission_mode: z.string().optional(),
+				model: z.string().optional(),
+				agent: z.string().optional(),
+			})
+			.passthrough()
+			.optional(),
+	})
+	.passthrough();
+
+export const AgyToolErrorSchema = z
+	.object({
+		type: z.string().optional(),
+		message: z.string().optional(),
+	})
+	.passthrough();
+
+export const AgyToolInfoSchema = z
+	.object({
+		name: z.string().optional(),
+		parameters: z.record(z.string(), z.unknown()).optional(),
+		output: z.unknown().optional(),
+		error: AgyToolErrorSchema.optional(),
+	})
+	.passthrough();
+
+export const AgyStepUpdateEventSchema = z
+	.object({
+		event: z.literal("step_update"),
+		step_update: z
+			.object({
+				conversation_id: z.string().optional(),
+				step_index: z.number(),
+				state: z.string(),
+				step_type: z.string(),
+				tool_name: z.string().optional(),
+				text_delta: z.string().optional(),
+				thinking: z.string().optional(),
+				duration_seconds: z.number().optional(),
+				usage: z.record(z.string(), z.unknown()).optional(),
+				tool_info: AgyToolInfoSchema.optional(),
+				subagent_info: z.record(z.string(), z.unknown()).optional(),
+			})
+			.passthrough(),
+	})
+	.passthrough();
+
+export const AgyUsageSchema = z
+	.object({
+		input_tokens: z.number().optional(),
+		output_tokens: z.number().optional(),
+		thinking_tokens: z.number().optional(),
+		cache_read_tokens: z.number().optional(),
+		total_tokens: z.number().optional(),
+	})
+	.passthrough();
+
+export const AgyResultEventSchema = z
+	.object({
+		event: z.literal("result"),
+		result: z
+			.object({
+				conversation_id: z.string().optional(),
+				status: z.string(),
+				response: z.string().optional(),
+				error: z.string().optional(),
+				finished_reason: z.string().optional(),
+				duration_seconds: z.number().optional(),
+				num_turns: z.number().optional(),
+				usage: AgyUsageSchema.optional(),
+			})
+			.passthrough(),
+	})
+	.passthrough();
+
+export const AgyStreamEventSchema = z.discriminatedUnion("event", [
+	AgyInitEventSchema,
+	AgyStepUpdateEventSchema,
+	AgyResultEventSchema,
+]);
+
+export type AgyInitEvent = z.infer<typeof AgyInitEventSchema>;
+export type AgyStepUpdateEvent = z.infer<typeof AgyStepUpdateEventSchema>;
+export type AgyResultEvent = z.infer<typeof AgyResultEventSchema>;
+export type AgyStreamEvent = z.infer<typeof AgyStreamEventSchema>;
+
+export function safeParseAgyStreamEvent(
+	jsonString: string,
+): AgyStreamEvent | null {
+	try {
+		const parsed = JSON.parse(jsonString);
+		const result = AgyStreamEventSchema.safeParse(parsed);
+		return result.success ? result.data : null;
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Type guard for checking if an event is a specific type
  */

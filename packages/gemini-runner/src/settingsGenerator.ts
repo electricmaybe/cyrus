@@ -377,3 +377,129 @@ export function setupGeminiSettings(
 		}
 	};
 }
+
+export interface AgyMcpServerConfig {
+	command?: string;
+	args?: string[];
+	env?: Record<string, string>;
+	serverUrl?: string;
+	headers?: Record<string, string>;
+	disabled?: boolean;
+}
+
+export function convertToAgyMcpConfig(
+	serverName: string,
+	config: McpServerConfig,
+): AgyMcpServerConfig | null {
+	const configAny = config as Record<string, unknown>;
+	if (
+		typeof configAny.listTools === "function" ||
+		typeof configAny.callTool === "function" ||
+		typeof configAny.name === "string"
+	) {
+		console.warn(
+			`[GeminiRunner] Skipping in-process SDK MCP server "${serverName}" for agy`,
+		);
+		return null;
+	}
+
+	const agyConfig: AgyMcpServerConfig = { disabled: false };
+	if (configAny.url && !configAny.command) {
+		agyConfig.serverUrl = configAny.url as string;
+		if (
+			configAny.headers &&
+			typeof configAny.headers === "object" &&
+			!Array.isArray(configAny.headers)
+		) {
+			agyConfig.headers = configAny.headers as Record<string, string>;
+		}
+		return agyConfig;
+	}
+	if (configAny.command) {
+		agyConfig.command = configAny.command as string;
+		if (Array.isArray(configAny.args)) {
+			agyConfig.args = configAny.args as string[];
+		}
+		if (
+			configAny.env &&
+			typeof configAny.env === "object" &&
+			!Array.isArray(configAny.env)
+		) {
+			agyConfig.env = configAny.env as Record<string, string>;
+		}
+		return agyConfig;
+	}
+	return null;
+}
+
+/**
+ * Configure ~/.gemini/config/mcp_config.json for `agy` without touching the git worktree.
+ * Restores any pre-existing mcp_config.json when the returned cleanup runs.
+ */
+export function setupAgyMcpConfig(
+	mcpServers: Record<string, McpServerConfig>,
+	homeDir: string = process.env.HOME || homedir(),
+): () => void {
+	const converted: Record<string, AgyMcpServerConfig> = {};
+	for (const [name, cfg] of Object.entries(mcpServers)) {
+		const mapped = convertToAgyMcpConfig(name, cfg);
+		if (mapped) {
+			converted[name] = mapped;
+		}
+	}
+	if (Object.keys(converted).length === 0) {
+		return () => {};
+	}
+
+	const configDir = join(homeDir, ".gemini", "config");
+	const configPath = join(configDir, "mcp_config.json");
+	const backupPath = join(configDir, "mcp_config.json.cyrus-backup");
+
+	mkdirSync(configDir, { recursive: true });
+	let existing: Record<string, unknown> = {};
+	let hadExisting = false;
+	if (existsSync(configPath)) {
+		hadExisting = true;
+		copyFileSync(configPath, backupPath);
+		try {
+			existing = JSON.parse(readFileSync(configPath, "utf8")) as Record<
+				string,
+				unknown
+			>;
+		} catch {
+			existing = {};
+		}
+	}
+
+	const existingServers =
+		existing.mcpServers && typeof existing.mcpServers === "object"
+			? (existing.mcpServers as Record<string, unknown>)
+			: {};
+	const merged = {
+		...existing,
+		mcpServers: {
+			...existingServers,
+			...converted,
+		},
+	};
+	writeFileSync(configPath, JSON.stringify(merged, null, 2), "utf8");
+	console.log(
+		`[GeminiRunner] Wrote agy MCP config (${Object.keys(converted).join(", ")}) to ${configPath}`,
+	);
+
+	return () => {
+		try {
+			if (hadExisting && existsSync(backupPath)) {
+				copyFileSync(backupPath, configPath);
+				unlinkSync(backupPath);
+			} else if (!hadExisting && existsSync(configPath)) {
+				unlinkSync(configPath);
+			}
+		} catch (err) {
+			console.warn(
+				"[GeminiRunner] Failed to restore agy mcp_config.json:",
+				err,
+			);
+		}
+	};
+}

@@ -8,6 +8,8 @@ import type {
 	SDKUserMessage,
 } from "cyrus-core";
 import type {
+	AgyInitEvent,
+	AgyResultEvent,
 	GeminiInitEvent,
 	GeminiMessageEvent,
 	GeminiStreamEvent,
@@ -378,4 +380,183 @@ export function extractSessionId(event: GeminiStreamEvent): string | null {
 		return event.session_id;
 	}
 	return null;
+}
+
+export function agyToolOutputToString(output: unknown): string {
+	if (output === undefined || output === null) return "Success";
+	if (typeof output === "string") return output;
+	try {
+		return JSON.stringify(output);
+	} catch {
+		return String(output);
+	}
+}
+
+export function agyInitToSDKMessage(
+	event: AgyInitEvent,
+	fallbackModel?: string,
+): SDKSystemMessage {
+	return {
+		type: "system",
+		subtype: "init",
+		agents: undefined,
+		apiKeySource: "user",
+		claude_code_version: "agy-adapter",
+		cwd: event.init?.cwd || cwd(),
+		tools: event.init?.tools || [],
+		mcp_servers: [],
+		model: event.init?.model || fallbackModel || "gemini-4-neon",
+		permissionMode:
+			event.init?.permission_mode === "always-proceed"
+				? "bypassPermissions"
+				: "default",
+		slash_commands: [],
+		output_style: "default",
+		skills: [],
+		plugins: [],
+		uuid: crypto.randomUUID(),
+		session_id: event.conversation_id,
+	};
+}
+
+export function agyCreateAssistantTextMessage(
+	text: string,
+	sessionId: string | null,
+): SDKAssistantMessage {
+	return {
+		type: "assistant",
+		message: createBetaMessage(text),
+		parent_tool_use_id: null,
+		uuid: crypto.randomUUID(),
+		session_id: sessionId || "pending",
+	};
+}
+
+export function agyCreateToolUseMessage(
+	toolUseId: string,
+	toolName: string,
+	parameters: Record<string, unknown>,
+	sessionId: string | null,
+): SDKAssistantMessage {
+	return {
+		type: "assistant",
+		message: createBetaMessage([
+			{
+				type: "tool_use",
+				id: toolUseId,
+				name: toolName,
+				input: parameters,
+			},
+		]),
+		parent_tool_use_id: null,
+		uuid: crypto.randomUUID(),
+		session_id: sessionId || "pending",
+	};
+}
+
+export function agyCreateToolResultMessage(
+	toolUseId: string,
+	output: unknown,
+	error: { type?: string; message?: string } | undefined,
+	sessionId: string | null,
+): SDKUserMessage {
+	const isError = Boolean(error);
+	const content = isError
+		? `Error: ${error?.message || "Tool error"}${error?.type ? ` [${error.type}]` : ""}`
+		: agyToolOutputToString(output);
+	return {
+		type: "user",
+		message: {
+			role: "user",
+			content: [
+				{
+					type: "tool_result",
+					tool_use_id: toolUseId,
+					content,
+					is_error: isError,
+				},
+			],
+		},
+		parent_tool_use_id: null,
+		session_id: sessionId || "pending",
+	};
+}
+
+export function agyResultToSDKMessage(
+	event: AgyResultEvent,
+	sessionId: string | null,
+	lastAssistantMessage?: SDKAssistantMessage | null,
+): SDKResultMessage {
+	const r = event.result;
+	const durationMs = Math.round((r.duration_seconds || 0) * 1000);
+	const usage = r.usage;
+	const baseUsage = {
+		input_tokens: usage?.input_tokens || 0,
+		output_tokens: usage?.output_tokens || 0,
+		cache_creation_input_tokens: 0,
+		cache_read_tokens: usage?.cache_read_tokens || 0,
+		cache_read_input_tokens: usage?.cache_read_tokens || 0,
+		...NOT_APPLIED_FALLBACK_CREDIT,
+		cache_creation: {
+			ephemeral_1h_input_tokens: 0,
+			ephemeral_5m_input_tokens: 0,
+		},
+		inference_geo: "unknown",
+		iterations: [],
+		output_tokens_details: {
+			thinking_tokens: usage?.thinking_tokens || 0,
+		},
+		server_tool_use: {
+			web_fetch_requests: 0,
+			web_search_requests: 0,
+		},
+		service_tier: "standard" as const,
+		speed: "standard" as const,
+	};
+
+	if (r.status === "SUCCESS") {
+		let resultContent = r.response || "Session completed successfully";
+		if (!r.response && lastAssistantMessage?.message?.content) {
+			const content = lastAssistantMessage.message.content;
+			if (Array.isArray(content) && content.length > 0) {
+				const textBlock = content.find((block) => block.type === "text");
+				if (textBlock && "text" in textBlock) {
+					resultContent = textBlock.text;
+				}
+			}
+		}
+		return {
+			type: "result",
+			subtype: "success",
+			duration_ms: durationMs,
+			duration_api_ms: 0,
+			is_error: false,
+			num_turns: r.num_turns || 1,
+			result: resultContent,
+			stop_reason: null,
+			total_cost_usd: 0,
+			usage: baseUsage,
+			modelUsage: {},
+			permission_denials: [],
+			uuid: crypto.randomUUID(),
+			session_id: r.conversation_id || sessionId || "pending",
+		};
+	}
+
+	return {
+		type: "result",
+		subtype: "error_during_execution",
+		duration_ms: durationMs,
+		duration_api_ms: 0,
+		is_error: true,
+		num_turns: r.num_turns || 0,
+		stop_reason: null,
+		errors: [r.error || `Antigravity session ended with status ${r.status}`],
+		total_cost_usd: 0,
+		usage: baseUsage,
+		modelUsage: {},
+		permission_denials: [],
+		uuid: crypto.randomUUID(),
+		session_id: r.conversation_id || sessionId || "pending",
+	};
 }

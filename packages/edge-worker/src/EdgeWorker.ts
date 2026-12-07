@@ -281,6 +281,8 @@ export class EdgeWorker extends EventEmitter {
 	private runnerSelectionService: RunnerSelectionService;
 	/** Global cap on concurrently executing runner sessions (see maxConcurrentSessions). */
 	private runnerSlots: SessionSemaphore;
+	/** Per-runner cap for Gemini/Antigravity (maxConcurrency: 1 for rolling quota protection). */
+	private geminiRunnerSlots: SessionSemaphore;
 	private toolPermissionResolver: ToolPermissionResolver;
 	private mcpConfigService: McpConfigService;
 	private runnerConfigBuilder: RunnerConfigBuilder;
@@ -623,6 +625,21 @@ export class EdgeWorker extends EventEmitter {
 		this.runnerSlots = new SessionSemaphore(
 			this.config.maxConcurrentSessions ?? Number.POSITIVE_INFINITY,
 			(message) => this.logger.info(message),
+		);
+		const geminiConcurrencyRaw = process.env.CYRUS_GEMINI_MAX_CONCURRENCY;
+		const geminiConcurrencyParsed = geminiConcurrencyRaw
+			? Number.parseInt(geminiConcurrencyRaw, 10)
+			: 5;
+		const geminiConcurrency =
+			geminiConcurrencyRaw === "0" || geminiConcurrencyRaw === "unlimited"
+				? Number.POSITIVE_INFINITY
+				: Number.isFinite(geminiConcurrencyParsed) &&
+						geminiConcurrencyParsed >= 1
+					? geminiConcurrencyParsed
+					: 5;
+		this.geminiRunnerSlots = new SessionSemaphore(
+			geminiConcurrency,
+			(message) => this.logger.info(`[Gemini] ${message}`),
 		);
 		this.toolPermissionResolver = new ToolPermissionResolver(
 			this.config,
@@ -5978,7 +5995,10 @@ ${taskSection}`;
 				return new ClaudeRunner(claudeConfig, this.isWarmSessionsEnabled());
 			}
 			case "gemini":
-				return new GeminiRunner(config);
+				return capRunnerStarts(
+					new GeminiRunner(config),
+					this.geminiRunnerSlots,
+				);
 			case "codex":
 				return new CodexRunner({
 					...config,

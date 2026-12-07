@@ -263,7 +263,9 @@ export class WorkerService {
 					| "codex"
 					| "cursor"
 					| "opencode"
-					| undefined) || edgeConfig.defaultRunner,
+					| undefined) ||
+				edgeConfig.defaultRunner ||
+				edgeConfig.defaultProvider,
 			webhookBaseUrl: process.env.CYRUS_BASE_URL,
 			serverPort: parsePort(process.env.CYRUS_SERVER_PORT, DEFAULT_SERVER_PORT),
 			serverHost: isExternalHost ? "0.0.0.0" : "localhost",
