@@ -383,6 +383,11 @@ export class RunnerFailover {
 		);
 	}
 
+	/** Whether the session already got the note for its current wait. */
+	hasNoted(sessionId: string): boolean {
+		return this.store.hasNoted(sessionId);
+	}
+
 	/**
 	 * Keep a prompt that arrived while the session's work is parked. The prompt
 	 * is delivered together with the work when it starts. Returns false when
@@ -419,7 +424,17 @@ export class RunnerFailover {
 		const alreadyNoted = this.store.hasNoted(work.sessionId);
 		// Parking the work again ends any start of it that was in flight.
 		this.starting.delete(id);
-		if (existing && options.fromWake) {
+		if (existing?.slotQueued && options.fromWake) {
+			// A restored slot-queue entry only waited for a slot and got no note;
+			// it now waits for a limit, which is a wait of its own.
+			entry = {
+				...existing,
+				requiredRunner: work.requiredRunner,
+				noted: alreadyNoted,
+				slotQueued: false,
+			};
+			this.reparked.add(id);
+		} else if (existing && options.fromWake) {
 			entry = { ...existing, requiredRunner: work.requiredRunner };
 			this.reparked.add(id);
 		} else if (existing) {
@@ -497,7 +512,7 @@ export class RunnerFailover {
 		this.store.addWaiting({
 			...work,
 			id,
-			noted: true,
+			noted: false,
 			slotQueued: true,
 			createdAt: new Date(this.now()).toISOString(),
 		});
@@ -630,10 +645,14 @@ export class RunnerFailover {
 		this.timer.unref?.();
 	}
 
-	/** Earliest instant an entry may start: runner availability and retry pause. */
+	/**
+	 * Earliest instant an entry may start: runner availability and retry pause.
+	 * A slot-queue entry did not wait for a limit, so limits do not hold it
+	 * back: its start path hands it over or parks it with the usual note.
+	 */
 	private readyAt(w: WaitingWork): number {
 		return Math.max(
-			this.wakeTimeFor(w) ?? this.now(),
+			(w.slotQueued ? undefined : this.wakeTimeFor(w)) ?? this.now(),
 			this.retryAt.get(w.id) ?? 0,
 		);
 	}

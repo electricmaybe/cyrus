@@ -6665,11 +6665,13 @@ ${taskSection}`;
 				runnerHandoff: { from: current, to: otherRunner, at: Date.now() },
 			};
 			const section = buildSection(current);
-			// Work started from the waiting list already got its waiting note
-			// (it continues by itself), so it gets no second note here.
-			const note = args.fromWake
-				? undefined
-				: `${label(current)} usage limit reached (${entry?.limitName ?? "usage limit"}${resetClock ? `, resets ${resetClock}` : ""}). Continuing on ${label(otherRunner)} (${model}).`;
+			// Parked work started from the waiting list already got its waiting
+			// note (it continues by itself), so it gets no second note here. Work
+			// restored from the slot queue got no note and gets this one.
+			const note =
+				args.fromWake && failover.hasNoted(sessionId)
+					? undefined
+					: `${label(current)} usage limit reached (${entry?.limitName ?? "usage limit"}${resetClock ? `, resets ${resetClock}` : ""}). Continuing on ${label(otherRunner)} (${model}).`;
 			const revert = () => {
 				session.metadata = {
 					...session.metadata,

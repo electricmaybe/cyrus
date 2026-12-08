@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Runner failover: work restored from the slot queue after a restart now posts the usual handoff note when handed over to the other runner, and posts the usual waiting note once if it has to wait for a usage limit; parked work that already got its waiting note still posts no second note. ([EM-4387](https://linear.app/electricmaybe/issue/EM-4387))
 - Runner failover: work that waited because Claude and Gemini were both at their usage limit no longer posts a second, outdated "usage limit reached" note when it starts; the waiting note is the only one. Stored work whose start took longer than 10 minutes is now removed, or waits again, as soon as that start ends, instead of staying stuck until the next restart. The repository setup script no longer fails in worktrees on machines without the original author's local file. ([EM-4386](https://linear.app/electricmaybe/issue/EM-4386))
 
 ### Changed
