@@ -105,6 +105,9 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 	let geminiConfigs: any[];
 	let claudeConfigs: any[];
 
+	let wireWorker: (w: any) => any;
+	let restartWorker: () => any;
+
 	beforeEach(() => {
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-12-07T14:22:55Z"));
@@ -216,66 +219,72 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 			linearWorkspaces: { "test-workspace": { linearToken: "t" } },
 			handlers: {},
 		} as EdgeWorkerConfig;
-		worker = new EdgeWorker(config);
-		// start() arms the wake timer once the service is ready; tests that do
-		// not call start() arm it here.
-		worker.runnerFailover.arm();
-		worker.sessionRepositories.set("s1", repo.id);
 		// The issue the stored work belongs to is open and delegated (checked
 		// before stored work starts).
 		issueState = { type: "started" };
 		issueDelegate = undefined;
-		worker.issueTrackers.set("test-workspace", {
-			fetchIssue: vi.fn(async () => ({
-				state: Promise.resolve(issueState),
-				delegateId: issueDelegate,
-			})),
-		});
-		worker.fetchFullIssueDetails = vi.fn().mockResolvedValue({
-			id: "issue-123",
-			identifier: "TEST-123",
-			description: "Do the thing",
-		});
-		worker.fetchIssueLabels = vi.fn().mockResolvedValue([]);
-		worker.determineSystemPromptFromLabels = vi
-			.fn()
-			.mockResolvedValue(undefined);
-		worker.buildSessionPrompt = vi.fn().mockResolvedValue("THE TASK PROMPT");
-		worker.savePersistedState = vi.fn().mockResolvedValue(undefined);
-		worker.gitService.getGitMetadataDirectoriesForWorkspace = vi.fn(() => []);
-		worker.buildAgentRunnerConfig = vi.fn(
-			async (
-				sess: any,
-				_r: any,
-				_id: any,
-				_sp: any,
-				_at: any,
-				_ad: any,
-				_dt: any,
-				resumeSessionId?: string,
-			) => {
-				// Use the real runner selection + pin logic.
-				const result = worker.runnerConfigBuilder.buildIssueConfig({
-					session: sess,
-					repository: repo,
-					sessionId: "s1",
-					allowedTools: [],
-					allowedDirectories: [],
-					disallowedTools: [],
-					resumeSessionId,
-					labels: [],
-					issueDescription: "Do the thing",
-					cyrusHome: TEST_CYRUS_HOME,
-					logger: worker.logger,
-					linearWorkspaceId: "test-workspace",
-					requireLinearWorkspaceId: () => "test-workspace",
-					onMessage: () => {},
-					onError: () => {},
-					createAskUserQuestionCallback: () => undefined,
-				});
-				return result;
-			},
-		);
+		wireWorker = (w: any) => {
+			w.sessionRepositories.set("s1", repo.id);
+			w.issueTrackers.set("test-workspace", {
+				fetchIssue: vi.fn(async () => ({
+					state: Promise.resolve(issueState),
+					delegateId: issueDelegate,
+				})),
+			});
+			w.fetchFullIssueDetails = vi.fn().mockResolvedValue({
+				id: "issue-123",
+				identifier: "TEST-123",
+				description: "Do the thing",
+			});
+			w.fetchIssueLabels = vi.fn().mockResolvedValue([]);
+			w.determineSystemPromptFromLabels = vi.fn().mockResolvedValue(undefined);
+			w.buildSessionPrompt = vi.fn().mockResolvedValue("THE TASK PROMPT");
+			w.savePersistedState = vi.fn().mockResolvedValue(undefined);
+			w.gitService.getGitMetadataDirectoriesForWorkspace = vi.fn(() => []);
+			w.buildAgentRunnerConfig = vi.fn(
+				async (
+					sess: any,
+					_r: any,
+					_id: any,
+					_sp: any,
+					_at: any,
+					_ad: any,
+					_dt: any,
+					resumeSessionId?: string,
+				) => {
+					// Use the real runner selection + pin logic.
+					const result = w.runnerConfigBuilder.buildIssueConfig({
+						session: sess,
+						repository: repo,
+						sessionId: "s1",
+						allowedTools: [],
+						allowedDirectories: [],
+						disallowedTools: [],
+						resumeSessionId,
+						labels: [],
+						issueDescription: "Do the thing",
+						cyrusHome: TEST_CYRUS_HOME,
+						logger: w.logger,
+						linearWorkspaceId: "test-workspace",
+						requireLinearWorkspaceId: () => "test-workspace",
+						onMessage: () => {},
+						onError: () => {},
+						createAskUserQuestionCallback: () => undefined,
+					});
+					return result;
+				},
+			);
+			return w;
+		};
+		restartWorker = () => {
+			worker.runnerFailover.dispose();
+			worker = wireWorker(new EdgeWorker(config));
+			return worker;
+		};
+		worker = wireWorker(new EdgeWorker(config));
+		// start() arms the wake timer once the service is ready; tests that do
+		// not call start() arm it here.
+		worker.runnerFailover.arm();
 	});
 
 	afterEach(() => {
@@ -518,6 +527,124 @@ describe("EdgeWorker - Claude usage-limit failover", () => {
 		expect(prompt).toContain("<handoff>");
 		expect(prompt).toContain("stopped by a Gemini usage limit");
 		expect(manager.createThoughtActivity).toHaveBeenCalledTimes(1); // no second note
+	});
+
+	it("work restored from the slot queue that is handed to the other runner posts the handoff note", async () => {
+		// Before restart: resume of a Claude session waits for a full Claude slot.
+		worker.claudeRunnerSlots = new SessionSemaphore(1);
+		await worker.claudeRunnerSlots.acquire();
+		session.agentRunner = undefined;
+		manager.getAllAgentRunners = vi.fn(() =>
+			session.agentRunner ? [session.agentRunner] : [],
+		);
+		const resume = worker.resumeAgentSession(
+			session,
+			repo,
+			"s1",
+			manager,
+			"please continue",
+			"",
+			false,
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(worker.runnerAvailabilityStore.listWaiting()).toHaveLength(1);
+		expect(worker.runnerAvailabilityStore.listWaiting()[0]).toMatchObject({
+			id: "session:s1",
+			slotQueued: true,
+		});
+		expect(manager.createThoughtActivity).not.toHaveBeenCalled();
+
+		// Service restarts; Claude is now limited while Gemini is free.
+		await worker.stop();
+		await resume;
+		claudeConfigs.length = 0;
+		geminiConfigs.length = 0;
+		session.agentRunner = undefined;
+
+		const restarted = restartWorker();
+		restarted.runnerAvailabilityStore.markUnavailable(
+			"claude",
+			new Date("2026-12-07T15:00:00Z"),
+			{ reason: "t", limitName: "5-hour limit" },
+		);
+		restarted.runnerFailover.arm();
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(claudeConfigs).toHaveLength(0);
+		expect(geminiConfigs).toHaveLength(1);
+		expect(session.metadata.runnerHandoff).toMatchObject({
+			from: "claude",
+			to: "gemini",
+		});
+		expect(geminiRunner.start.mock.calls[0][0]).toContain("<handoff>");
+		expect(manager.createThoughtActivity).toHaveBeenCalledTimes(1);
+		expect(manager.createThoughtActivity.mock.calls[0][1]).toBe(
+			"Claude usage limit reached (5-hour limit, resets 15:00 UTC). Continuing on Gemini (gemini-4-neon).",
+		);
+	});
+
+	it("work restored from the slot queue that has to wait for a limit posts the waiting note once", async () => {
+		// Before restart: resume of a Claude session waits for a full Claude slot.
+		worker.claudeRunnerSlots = new SessionSemaphore(1);
+		await worker.claudeRunnerSlots.acquire();
+		session.agentRunner = undefined;
+		manager.getAllAgentRunners = vi.fn(() =>
+			session.agentRunner ? [session.agentRunner] : [],
+		);
+		const resume = worker.resumeAgentSession(
+			session,
+			repo,
+			"s1",
+			manager,
+			"please continue",
+			"",
+			false,
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(worker.runnerAvailabilityStore.listWaiting()).toHaveLength(1);
+		expect(manager.createThoughtActivity).not.toHaveBeenCalled();
+
+		// Service restarts; both runners are limited.
+		await worker.stop();
+		await resume;
+		claudeConfigs.length = 0;
+		geminiConfigs.length = 0;
+		session.agentRunner = undefined;
+
+		const restarted = restartWorker();
+		restarted.runnerAvailabilityStore.markUnavailable(
+			"claude",
+			new Date("2026-12-07T15:00:00Z"),
+			{ reason: "t", limitName: "5-hour limit" },
+		);
+		restarted.runnerAvailabilityStore.markUnavailable(
+			"gemini",
+			new Date("2026-12-07T14:40:00Z"),
+			{ reason: "t" },
+		);
+		restarted.runnerFailover.arm();
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Parked with one waiting note; no runner started yet.
+		expect(claudeConfigs).toHaveLength(0);
+		expect(geminiConfigs).toHaveLength(0);
+		expect(restarted.runnerAvailabilityStore.listWaiting()).toHaveLength(1);
+		expect(restarted.runnerAvailabilityStore.listWaiting()[0]).toMatchObject({
+			id: "session:s1",
+			slotQueued: false,
+			noted: true,
+		});
+		expect(manager.createThoughtActivity).toHaveBeenCalledTimes(1);
+		expect(manager.createThoughtActivity.mock.calls[0][1]).toBe(
+			"Claude and Gemini are both at their usage limit. This work continues automatically at about 14:42 UTC.",
+		);
+
+		// When Gemini resets first, work starts on Gemini with no second note.
+		await vi.advanceTimersByTimeAsync(21 * 60_000);
+		expect(claudeConfigs).toHaveLength(0);
+		expect(geminiConfigs).toHaveLength(1);
+		expect(geminiRunner.start.mock.calls[0][0]).toContain("<handoff>");
+		expect(manager.createThoughtActivity).toHaveBeenCalledTimes(1);
 	});
 
 	it("a stop signal for the session removes waiting work", async () => {

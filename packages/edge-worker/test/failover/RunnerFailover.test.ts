@@ -1128,6 +1128,49 @@ describe("RunnerFailover", () => {
 			expect(store.listWaiting()).toHaveLength(0);
 		});
 
+		it("a restored slot-queue entry (including an older file with noted: true) parks with one waiting note when both runners are limited", async () => {
+			// Simulate an entry written by an earlier version (slotQueued: true, noted: true).
+			store.addWaiting({
+				id: "session:q1",
+				kind: "resume",
+				sessionId: "q1",
+				noted: true,
+				slotQueued: true,
+				createdAt: new Date(clock).toISOString(),
+				payload: { promptBody: "continue" },
+			});
+			limitBoth();
+			const failover = build();
+			host.startWaiting.mockImplementationOnce(async () => {
+				await failover.waitFor(
+					{
+						kind: "resume",
+						sessionId: "q1",
+						payload: { promptBody: "continue" },
+					},
+					{ fromWake: true, note: () => "both limited" },
+				);
+			});
+			failover.arm();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+			expect(host.postNote).toHaveBeenCalledTimes(1);
+			expect(host.postNote).toHaveBeenCalledWith("q1", "both limited");
+			expect(store.hasNoted("q1")).toBe(true);
+			expect(store.listWaiting()[0]).toMatchObject({
+				id: "session:q1",
+				slotQueued: false,
+				noted: true,
+			});
+
+			// Now parked by the limit: does not spin before the reset, wakes once after.
+			await advance(5 * 60_000);
+			expect(host.startWaiting).toHaveBeenCalledTimes(1);
+			await advance(5 * 60_000 + MARGIN);
+			expect(host.startWaiting).toHaveBeenCalledTimes(2);
+			expect(host.postNote).toHaveBeenCalledTimes(1);
+		});
+
 		// D: Gemini detection
 		const geminiFailure = (text: string) => ({
 			type: "result",
