@@ -171,6 +171,11 @@ import { LiveChatRepositoryProvider } from "./ChatRepositoryProvider.js";
 import type { ChatSessionHandlerDeps } from "./ChatSessionHandler.js";
 import { ChatSessionHandler } from "./ChatSessionHandler.js";
 import { ConfigManager, type RepositoryChanges } from "./ConfigManager.js";
+import {
+	CtoReviewWebhookNotifier,
+	notifyOnRunnerEnd,
+	readCtoReviewWebhookConfig,
+} from "./CtoReviewWebhook.js";
 import { DefaultSkillsDeployer } from "./DefaultSkillsDeployer.js";
 import { DeviceHeartbeat } from "./DeviceHeartbeat.js";
 import { EgressProxy } from "./EgressProxy.js";
@@ -344,6 +349,8 @@ export class EdgeWorker extends EventEmitter {
 	private runnerSelectionService: RunnerSelectionService;
 	/** Claude <-> Gemini usage-limit failover (see docs/RUNNER_FAILOVER.md). */
 	private runnerFailover: RunnerFailover;
+	/** Signed webhook to the reviewer on "In Review" (docs/CTO_REVIEW_WEBHOOK.md). */
+	private ctoReviewWebhook: CtoReviewWebhookNotifier;
 	private runnerAvailabilityStore: RunnerAvailabilityStore;
 	/**
 	 * Sessions whose runner was just replaced after a usage limit. Until the new
@@ -459,6 +466,10 @@ export class EdgeWorker extends EventEmitter {
 		this.cyrusHome = config.cyrusHome;
 		this.githubTokenStore = new GitHubTokenStore(this.cyrusHome);
 		this.logger = createLogger({ component: "EdgeWorker" });
+		this.ctoReviewWebhook = new CtoReviewWebhookNotifier({
+			config: readCtoReviewWebhookConfig(),
+			logger: createLogger({ component: "CtoReviewWebhook" }),
+		});
 		this.persistenceManager = new PersistenceManager(
 			join(this.cyrusHome, "state"),
 		);
@@ -3909,6 +3920,15 @@ ${taskSection}`;
 			} else if (isAgentSessionPromptedWebhook(webhook)) {
 				await this.handleUserPromptedAgentActivity(webhook);
 			} else if (isIssueStateChangeWebhook(webhook)) {
+				// The notification carries no state: the reviewer webhook re-reads
+				// the issue (fire and forget, no-op when not configured).
+				this.checkCtoReviewWebhook(
+					webhook.notification?.issueId ??
+						(webhook.notification as { issue?: { id?: string } } | undefined)
+							?.issue?.id,
+					webhook.organizationId,
+					"issueStatusChanged",
+				);
 				// Intentional early return: state changes are handled exclusively via the message bus
 				// (handleIssueStateChangeMessage), not the legacy webhook path. This differs from
 				// unassign which still uses the legacy handler — state change was built message-bus-first.
@@ -3920,6 +3940,11 @@ ${taskSection}`;
 				// Handle issue title/description/attachments updates - feed changes into active session
 				await this.handleIssueContentUpdate(webhook);
 			} else if (isIssueStateIdUpdateWebhook(webhook)) {
+				this.checkCtoReviewWebhook(
+					webhook.data.id,
+					webhook.organizationId,
+					"Issue.update",
+				);
 				// Handle issue state changes — wake up parked sessions when blocking issues complete
 				await this.handleIssueStateChange(webhook);
 			} else {
@@ -6733,6 +6758,9 @@ ${taskSection}`;
 		}
 		await this.agentSessionManager.handleClaudeMessage(sessionId, message);
 		this.releaseSlotsIfWaitingForWakeup(sessionId, message);
+		if ((message as { type?: string }).type === "result") {
+			this.checkCtoReviewWebhookForSession(sessionId, "session result");
+		}
 		if (runner && this.runnerFailover.isEnabled()) {
 			await this.runnerFailover.maybeSimulate({
 				sessionId,
@@ -6934,7 +6962,55 @@ ${taskSection}`;
 			perRunnerSlots && Number.isFinite(perRunnerSlots.currentLimit)
 				? capRunnerStarts(globallyCapped, perRunnerSlots)
 				: globallyCapped;
-		return origin ? markOriginOnStop(runner, origin) : runner;
+		const marked = origin ? markOriginOnStop(runner, origin) : runner;
+		return startingSessionId && this.ctoReviewWebhook.isEnabled()
+			? notifyOnRunnerEnd(marked, () =>
+					this.checkCtoReviewWebhookForSession(
+						startingSessionId,
+						"session end",
+					),
+				)
+			: marked;
+	}
+
+	/**
+	 * Re-read a Linear issue and send the reviewer webhook when it just moved
+	 * to "In Review" while delegated to Cyrus. Fire and forget: never awaited,
+	 * never throws, does nothing when CTO_WEBHOOK_URL / _SECRET are unset.
+	 */
+	private checkCtoReviewWebhook(
+		issueId: string | undefined,
+		linearWorkspaceId: string | undefined,
+		trigger: string,
+	): void {
+		if (!this.ctoReviewWebhook.isEnabled()) return;
+		const issueTracker = linearWorkspaceId
+			? this.issueTrackers.get(linearWorkspaceId)
+			: undefined;
+		void this.ctoReviewWebhook.checkIssue(issueId, issueTracker, trigger);
+	}
+
+	/** {@link checkCtoReviewWebhook} for the Linear issue of a session. */
+	private checkCtoReviewWebhookForSession(
+		sessionId: string,
+		trigger: string,
+	): void {
+		if (!this.ctoReviewWebhook.isEnabled()) return;
+		try {
+			const session = this.agentSessionManager.getSession(sessionId);
+			if (!session) return;
+			if (session.issueContext && session.issueContext.trackerId !== "linear") {
+				return;
+			}
+			const issueId = session.issueContext?.issueId ?? session.issueId;
+			const repoId = this.sessionRepositories.get(sessionId);
+			const linearWorkspaceId = repoId
+				? this.repositories.get(repoId)?.linearWorkspaceId
+				: undefined;
+			this.checkCtoReviewWebhook(issueId, linearWorkspaceId, trigger);
+		} catch (error) {
+			this.logger.debug("CTO review webhook: session lookup failed", error);
+		}
 	}
 
 	private buildRunnerForType(
