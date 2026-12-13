@@ -67,6 +67,8 @@ export interface SerializableEdgeWorkerState {
 	// Issue to repository mapping (for caching user repository selections)
 	// v4.1: string[] (multi-repo). Migration: old Record<string, string> auto-converts.
 	issueRepositoryCache?: Record<string, string[]>;
+	// Comment ids of app mentions already handled (bounded, oldest first)
+	appMentionHandledCommentIds?: string[];
 }
 
 /**
