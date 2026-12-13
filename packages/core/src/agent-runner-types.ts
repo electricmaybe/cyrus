@@ -531,6 +531,14 @@ export interface AgentRunnerConfig {
 	 * in one chat thread carries over to every other thread on that platform.
 	 */
 	autoMemoryDirectory?: string;
+	/**
+	 * `cgroup.procs` file of the session's memory group (cgroup v2). When set,
+	 * the agent process is started through a tiny shell step that joins this
+	 * group before the agent runs, so the agent and every child it starts
+	 * share the session's memory and process limits. Only the Claude and
+	 * Gemini runners use this; unset means the spawn is exactly as before.
+	 */
+	cgroupProcsFile?: string;
 	/** Prompt template version information */
 	promptVersions?: {
 		userPromptVersion?: string;

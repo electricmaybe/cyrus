@@ -94,6 +94,12 @@ export interface ClaudeRunnerConfig {
 	 * returned object proxies stdin/stdout and exit.
 	 */
 	spawnClaudeCodeProcess?: (options: SpawnOptions) => SpawnedProcess;
+	/**
+	 * `cgroup.procs` file of the session's memory group (cgroup v2). When set
+	 * and no `spawnClaudeCodeProcess` is given, Claude Code is started through
+	 * a tiny shell step that joins this group first. Unset: spawn as before.
+	 */
+	cgroupProcsFile?: string;
 	extraArgs?: Record<string, string | null>; // Additional CLI arguments to pass to Claude Code (e.g., { 'output-format': 'json' } for --output-format=json, or { verbose: null } for boolean flags)
 	/**
 	 * Callback for handling AskUserQuestion tool invocations.

@@ -82,6 +82,7 @@ import {
 	PersistenceManager,
 	requireLinearWorkspaceId,
 	resolvePath,
+	SessionCgroupManager,
 	WebhookIpValidator,
 } from "cyrus-core";
 import { CursorRunner } from "cyrus-cursor-runner";
@@ -372,6 +373,17 @@ export class EdgeWorker extends EventEmitter {
 		AgentRunnerConfig,
 		RunnerOrigin
 	>();
+	/** Per-session memory groups (cgroup v2); off when the host cannot do it. */
+	private readonly sessionCgroups = new SessionCgroupManager({
+		logger: createLogger({ component: "SessionMemoryLimit" }),
+	});
+	/** Memory group of the run a config was built for. */
+	private readonly runnerCgroups = new WeakMap<
+		AgentRunnerConfig,
+		{ key: string; sessionId: string }
+	>();
+	/** Memory group key per agent session (for cleanup at a final state). */
+	private readonly sessionCgroupKeys = new Map<string, string>();
 	/** Global cap on concurrently executing runner sessions (see maxConcurrentSessions). */
 	private runnerSlots: SessionSemaphore;
 	/** Per-runner cap for Gemini/Antigravity (maxConcurrency: 1 for rolling quota protection). */
@@ -849,6 +861,10 @@ export class EdgeWorker extends EventEmitter {
 
 		// Load persisted state for each repository
 		await this.loadPersistedState();
+
+		// Own memory group per session (cgroup v2). Logs one line and does
+		// nothing when the host cannot do it.
+		this.sessionCgroups.initialize();
 
 		// Pre-warm the 30 most recent Claude sessions in the background
 		// so their first query after restart has near-zero cold-start latency.
@@ -3268,6 +3284,7 @@ ${taskSection}`;
 		// of that may remove the stored queue the next boot starts.
 		this.runnerFailover.beginShutdown();
 		this.deviceHeartbeat.stop();
+		this.sessionCgroups.stopAll();
 		// Stop config file watcher
 		await this.configManager.stop();
 		this.planeIssueTracker?.dispose();
@@ -4145,6 +4162,17 @@ ${taskSection}`;
 				`Session stopped — ${message.workItemIdentifier} was marked as Done or Canceled.`,
 			);
 			this.agentSessionManager.removeSession(session.id);
+		}
+
+		// End what is left in the issues' memory groups and remove them.
+		const cgroupKeys = new Set<string>([issueId]);
+		for (const session of sessions) {
+			const key = this.sessionCgroupKeys.get(session.id);
+			if (key) cgroupKeys.add(key);
+			this.sessionCgroupKeys.delete(session.id);
+		}
+		for (const key of cgroupKeys) {
+			await this.sessionCgroups.destroy(key);
 		}
 
 		// Build the set of repositories involved with this issue so per-repo
@@ -6963,14 +6991,63 @@ ${taskSection}`;
 				? capRunnerStarts(globallyCapped, perRunnerSlots)
 				: globallyCapped;
 		const marked = origin ? markOriginOnStop(runner, origin) : runner;
-		return startingSessionId && this.ctoReviewWebhook.isEnabled()
-			? notifyOnRunnerEnd(marked, () =>
-					this.checkCtoReviewWebhookForSession(
-						startingSessionId,
-						"session end",
-					),
+		const notified =
+			startingSessionId && this.ctoReviewWebhook.isEnabled()
+				? notifyOnRunnerEnd(marked, () =>
+						this.checkCtoReviewWebhookForSession(
+							startingSessionId,
+							"session end",
+						),
+					)
+				: marked;
+		return this.watchSessionCgroup(notified, config);
+	}
+
+	/**
+	 * While a run in a session memory group runs, report kernel OOM kills to
+	 * the session; at the end of the run remove the group if it is empty
+	 * (background processes are left alone).
+	 */
+	private watchSessionCgroup(
+		runner: IAgentRunner,
+		config: AgentRunnerConfig,
+	): IAgentRunner {
+		const cgroup = this.runnerCgroups.get(config);
+		if (!cgroup) return runner;
+		const { key, sessionId } = cgroup;
+		this.sessionCgroups.watch(key, (event) => {
+			void this.agentSessionManager
+				.createThoughtActivity(
+					sessionId,
+					`A command used more than ${event.limitText} of memory and was stopped. The session goes on.`,
 				)
-			: marked;
+				.catch((error) =>
+					this.logger.debug("Session memory limit: note failed", error),
+				);
+		});
+		return notifyOnRunnerEnd(runner, () =>
+			this.sessionCgroups.releaseIfEmpty(key),
+		);
+	}
+
+	/**
+	 * Put a Claude / Gemini run into its session memory group (reused when the
+	 * session continues). No change to the config when the feature is off.
+	 */
+	private attachSessionCgroup(
+		config: AgentRunnerConfig,
+		runnerType: RunnerType,
+		session: CyrusAgentSession | undefined,
+		sessionId: string,
+	): void {
+		if (runnerType !== "claude" && runnerType !== "gemini") return;
+		if (!this.sessionCgroups.isEnabled()) return;
+		const key = session?.issueContext?.issueId ?? session?.issueId ?? sessionId;
+		const group = this.sessionCgroups.prepareSession(key);
+		if (!group) return;
+		config.cgroupProcsFile = group.procsFile;
+		this.runnerCgroups.set(config, { key, sessionId });
+		this.sessionCgroupKeys.set(sessionId, key);
 	}
 
 	/**
@@ -8315,6 +8392,12 @@ ${input.userComment}
 
 		runnerOrigin.runnerType = result.runnerType;
 		this.runnerOrigins.set(result.config, runnerOrigin);
+		this.attachSessionCgroup(
+			result.config,
+			result.runnerType,
+			session,
+			sessionId,
+		);
 		if (
 			result.runnerType === "claude" &&
 			sessionPlatform === "linear" &&

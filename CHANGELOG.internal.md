@@ -4,6 +4,10 @@ This changelog documents internal development changes, refactors, tooling update
 
 ## [Unreleased]
 
+### Added
+
+- Per-session memory limit with cgroup v2 (EM-4583): `SessionCgroupManager` in `cyrus-core` sets up a `main` group and one group per issue/session (`CYRUS_SESSION_MEMORY_MAX`, default `6G`, `0`/`off` switches it off; `CYRUS_SESSION_PIDS_MAX`, default 1024). Claude (via `spawnClaudeCodeProcess`) and Gemini start through a small `sh` step that joins the group before the agent runs. OOM kills are logged and posted to the session at most once per minute; groups are killed and removed when the issue reaches a final state. Without a writable cgroup v2 file system it logs one line and changes nothing. New CI job `session-memory-limit` runs a real test in a privileged container.
+
 ## [0.2.86] - 2026-11-25
 
 - Release 0.2.86 (CYPACK-1661); no internal-only changes since 0.2.85.

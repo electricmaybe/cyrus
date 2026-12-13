@@ -283,6 +283,27 @@ export {
 	LINEAR_WEBHOOK_IPS,
 	WebhookIpValidator,
 } from "./security/index.js";
+// Platform-agnostic webhook type aliases - exported from issue-tracker
+// These are now defined in issue-tracker/types.ts as aliases to Linear SDK webhook types
+// EdgeWorker and other high-level code should use these generic names via issue-tracker exports
+// Per-session memory limits (cgroup v2)
+export type {
+	SessionCgroupGroup,
+	SessionCgroupManagerOptions,
+	SessionCgroupOomEvent,
+	SessionCgroupSettings,
+} from "./session-cgroup/SessionCgroups.js";
+export {
+	buildCgroupSpawnCommand,
+	CGROUP_JOIN_SCRIPT,
+	DEFAULT_SESSION_MEMORY_MAX,
+	DEFAULT_SESSION_PIDS_MAX,
+	formatBytes,
+	parseMemorySize,
+	readSessionCgroupSettings,
+	SessionCgroupManager,
+	sessionCgroupName,
+} from "./session-cgroup/SessionCgroups.js";
 // Simple Agent Runner types
 export type {
 	IAgentProgressEvent,
@@ -291,6 +312,3 @@ export type {
 	ISimpleAgentRunner,
 	ISimpleAgentRunnerConfig,
 } from "./simple-agent-runner-types.js";
-// Platform-agnostic webhook type aliases - exported from issue-tracker
-// These are now defined in issue-tracker/types.ts as aliases to Linear SDK webhook types
-// EdgeWorker and other high-level code should use these generic names via issue-tracker exports
