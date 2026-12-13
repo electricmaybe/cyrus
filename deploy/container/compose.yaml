@@ -1,0 +1,35 @@
+# Cyrus in one container. See docs/CONTAINER.md.
+#
+#   cp deploy/container/env.example deploy/container/.env   # then fill it in
+#   docker compose -f deploy/container/compose.yaml up -d --build
+#
+# Values in ${...} come from the shell or from .env next to this file.
+
+services:
+  cyrus:
+    image: ${CYRUS_IMAGE:-cyrus:local}
+    build:
+      context: .
+    env_file:
+      - path: ${CYRUS_ENV_FILE:-.env}
+        required: true
+    volumes:
+      - ${CYRUS_DATA:-cyrus-data}:/data
+    ports:
+      - "127.0.0.1:${CYRUS_HOST_PORT:-3456}:${CYRUS_SERVER_PORT:-3456}"
+    mem_limit: ${CYRUS_MEMORY_LIMIT:-12g}
+    pids_limit: ${CYRUS_PIDS_LIMIT:-4096}
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      # In prepare mode cyrus does not run; the marker file counts as healthy.
+      test: ["CMD-SHELL", "test -f /tmp/cyrus-prepared || curl -fsS -o /dev/null http://127.0.0.1:$${CYRUS_SERVER_PORT:-3456}/status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30m
+
+volumes:
+  cyrus-data:
