@@ -16,6 +16,8 @@ Then in your agent:
 
 The setup skill walks you through everything below — automatically.
 
+To run Cyrus in a container (Docker or Podman) instead, see [Running Cyrus in a container](./CONTAINER.md).
+
 ---
 
 ## Manual Setup

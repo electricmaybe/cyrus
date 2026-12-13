@@ -1,0 +1,123 @@
+name: Container
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/container/**'
+      - '.github/workflows/container.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'deploy/container/**'
+      - '.github/workflows/container.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The commit under test. start.sh fetches and builds exactly this commit.
+  CYRUS_TEST_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+  # node:22-bookworm, same digest as in deploy/container/Dockerfile.
+  PLAIN_IMAGE: node:22-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31
+
+jobs:
+  lint:
+    name: shellcheck and start.sh tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: shellcheck
+        run: shellcheck -x deploy/container/start.sh deploy/container/test/*.sh
+      - name: start.sh tests (offline)
+        run: bash deploy/container/test/start.test.sh
+
+  podman:
+    name: podman build, rootless run
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v7
+      - name: podman build
+        run: podman build -t cyrus:podman deploy/container
+      - name: rootless run with no-new-privileges
+        run: |
+          test "$(id -u)" != 0
+          podman run --rm --security-opt no-new-privileges cyrus:podman \
+            bash -c 'node -v && gh --version | head -1 && tini --version && jq --version && bwrap --version && socat -V | head -2 && psql --version && python3 --version && zip -v | head -2'
+
+  image:
+    name: prepare mode (image, compose)
+    runs-on: ubuntu-latest
+    needs: lint
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: deploy/container
+    steps:
+      - uses: actions/checkout@v7
+      - name: docker build
+        run: docker build -t cyrus:ci .
+      - name: dummy settings
+        run: |
+          cat > .env <<EOF
+          LINEAR_CLIENT_ID=dummy
+          LINEAR_CLIENT_SECRET=dummy
+          LINEAR_WEBHOOK_SECRET=dummy
+          CLAUDE_CODE_OAUTH_TOKEN=dummy
+          GH_TOKEN=dummy
+          CYRUS_REPOS=https://github.com/octocat/Hello-World.git|master|CI
+          CYRUS_FORK_REPO=${{ github.server_url }}/${{ github.repository }}.git
+          CYRUS_REF=${CYRUS_TEST_REF}
+          CYRUS_PREPARE_ONLY=1
+          CYRUS_HOST_EXTERNAL=true
+          CYRUS_IMAGE=cyrus:ci
+          EOF
+      - name: docker compose config
+        run: docker compose config --quiet && docker compose config --services
+      - name: start in prepare mode
+        run: docker compose up -d --no-build
+      - name: wait for PREPARED and check
+        run: bash test/prepare-check.sh "$(docker compose ps -aq cyrus)" "$CYRUS_TEST_REF" 3600
+      - name: logs
+        if: always()
+        run: docker compose logs --no-color 2>&1 | tail -200
+      - name: clean up
+        if: always()
+        run: docker compose down -v
+
+  plain:
+    name: prepare mode (plain node:22-bookworm, mounted start.sh)
+    runs-on: ubuntu-latest
+    needs: lint
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - name: start in prepare mode
+        run: |
+          cat > "$RUNNER_TEMP/ci.env" <<EOF
+          LINEAR_CLIENT_ID=dummy
+          LINEAR_CLIENT_SECRET=dummy
+          LINEAR_WEBHOOK_SECRET=dummy
+          CLAUDE_CODE_OAUTH_TOKEN=dummy
+          GH_TOKEN=dummy
+          CYRUS_REPOS=https://github.com/octocat/Hello-World.git|master|CI
+          CYRUS_FORK_REPO=${{ github.server_url }}/${{ github.repository }}.git
+          CYRUS_REF=${CYRUS_TEST_REF}
+          CYRUS_PREPARE_ONLY=1
+          EOF
+          docker run -d --name cyrus-plain \
+            --env-file "$RUNNER_TEMP/ci.env" \
+            --security-opt no-new-privileges \
+            -v cyrus-plain-data:/data \
+            -v "$PWD/deploy/container/start.sh:/start.sh:ro" \
+            "$PLAIN_IMAGE" bash /start.sh
+      - name: wait for PREPARED and check
+        run: bash deploy/container/test/prepare-check.sh cyrus-plain "$CYRUS_TEST_REF" 3600
+      - name: logs
+        if: always()
+        run: docker logs cyrus-plain 2>&1 | tail -200
+      - name: clean up
+        if: always()
+        run: docker rm -f cyrus-plain; docker volume rm cyrus-plain-data || true
