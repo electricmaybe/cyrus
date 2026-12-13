@@ -6,7 +6,7 @@ This changelog documents internal development changes, refactors, tooling update
 
 ### Added
 
-- Add `CacheCleanup` in `edge-worker`: a weekly cleanup (Sunday 03:00 UTC) of the npm, npx and Playwright download caches plus `pnpm store prune`, run only when no session runs, nothing is queued, waiting or being created, and no process uses the folder. Controlled by `CYRUS_CACHE_CLEANUP` (`on`, `off`, `dry-run`); the last run is stored in `cache-cleanup.json` in the Cyrus home. Test setups and F1 turn it off. See `docs/SELF_HOSTING.md`.
+- Add `CacheCleanup` in `edge-worker`: a weekly cleanup (Sunday 03:00 UTC) of the npm, npx and Playwright download caches plus `pnpm store prune`, run only when no session runs, nothing is queued, waiting or being created, and no process uses the folder. Controlled by `CYRUS_CACHE_CLEANUP` (`on`, `off`, `dry-run`); the last run is stored in `cache-cleanup.json` in the Cyrus home. Test setups and F1 turn it off. See `docs/SELF_HOSTING.md`. ([EM-4584](https://linear.app/electricmaybe/issue/EM-4584/cyrus-clean-download-caches-once-a-week-only-when-no-session-runs), [#6](https://github.com/electricmaybe/cyrus/pull/6))
 
 ## [0.2.86] - 2026-11-25
 
