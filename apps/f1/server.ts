@@ -283,6 +283,9 @@ async function startServer(): Promise<void> {
 		// Create EdgeWorker configuration
 		const config = createEdgeWorkerConfig();
 
+		// A test drive must not clean the developer's real download caches.
+		process.env.CYRUS_CACHE_CLEANUP ??= "off";
+
 		// Initialize EdgeWorker
 		const edgeWorker = new EdgeWorker(config);
 

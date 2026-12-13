@@ -305,6 +305,28 @@ Cyrus stores its configuration in `~/.cyrus/config.json`. You can customize tool
 
 For detailed options, see the [Configuration File Reference](./CONFIG_FILE.md).
 
+### Weekly Cache Cleanup
+
+Sessions download packages and browsers, and these caches grow by several gigabytes a day. Once a week (Sunday 03:00 UTC) Cyrus removes them, but only when no session runs, nothing is queued or waiting, and no session is being created. If Cyrus is busy at that time, it looks again every 15 minutes. The time of the last run is stored in `~/.cyrus/cache-cleanup.json`, so a restart neither repeats nor skips a run. If the last run is more than 7 days old when Cyrus starts, the cleanup runs at the first idle moment after 10 minutes.
+
+Only these are removed:
+
+- `~/.npm/_cacache` and `~/.npm/_npx`
+- `~/.cache/ms-playwright`, only when `PLAYWRIGHT_BROWSERS_PATH` is set to another existing folder
+- unused packages in the pnpm store (`pnpm store prune`, at most 10 minutes), when pnpm and a store exist
+
+Worktrees, `node_modules`, repositories, logs, session history, settings and sign-ins are never touched. A folder is skipped when it is a symbolic link, resolves outside the home folder, or is in use by a running process (its working folder or an open file). Each folder is first renamed to `<name>.cleanup-<time>` and then deleted in the background; left-overs of an interrupted run are deleted at the next start. Each run writes one log line with what was removed, the space freed, the free space before and after, and the duration.
+
+Set `CYRUS_CACHE_CLEANUP` in `~/.cyrus/.env`:
+
+| Value | Effect |
+|-------|--------|
+| `on` (default) | Clean up weekly as described above |
+| `dry-run` | Log the sizes that would be removed; delete nothing |
+| `off` | Do nothing |
+
+An unknown value turns the cleanup off.
+
 ---
 
 ## Troubleshooting
