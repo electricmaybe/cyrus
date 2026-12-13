@@ -329,6 +329,23 @@ An unknown value turns the cleanup off.
 
 ---
 
+## Memory limit per session
+
+On Linux, Cyrus can give every Claude and Gemini session its own memory and process limit with control groups (cgroup v2). Then one runaway command, for example a test that leaks memory, is stopped by the kernel before it takes the memory of all other sessions. The session itself goes on, and Cyrus posts a short note to the Linear session: "A command used more than 6 GB of memory and was stopped. The session goes on."
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `CYRUS_SESSION_MEMORY_MAX` | `6G` | Memory limit per session (`512M`, `2G`, …). `0` or `off` switches the feature off. A value Cyrus cannot read is logged and the default is used. |
+| `CYRUS_SESSION_PIDS_MAX` | `1024` | Maximum number of processes per session. |
+
+Each session also gets 1 GB of swap at most (when the kernel offers swap limits). Sessions of the same issue share one group, which is reused when the session continues and removed when the issue is done or canceled.
+
+**What the host needs:** Cyrus must run as root in a container with its own cgroup namespace and a **writable** `/sys/fs/cgroup` (cgroup v2 with the `memory` and `pids` controllers), for example `docker run --cgroupns=private` with write access to the cgroup file system. At start Cyrus moves its own processes into a group `main` and creates one group per session next to it.
+
+When any of this is missing (no cgroup v2, read-only `/sys/fs/cgroup`, not inside its own cgroup namespace, …), Cyrus logs one line starting with `Session memory limit: not available` with the reason and works exactly as without the feature. Codex, Cursor and OpenCode sessions do not use the limit.
+
+---
+
 ## Troubleshooting
 
 ### OAuth Authorization Fails

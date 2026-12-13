@@ -76,4 +76,32 @@ describe("spawnClaudeCodeProcess", () => {
 
 		expect(getQueryOptions()).not.toHaveProperty("spawnClaudeCodeProcess");
 	});
+
+	it("should start Claude Code in the session memory group when one is set", async () => {
+		mockSuccessfulQuery();
+		const runner = new ClaudeRunner({
+			...baseConfig,
+			cgroupProcsFile: "/sys/fs/cgroup/cyrus-EM-1/cgroup.procs",
+		});
+		await runner.start("test");
+
+		expect(typeof getQueryOptions().spawnClaudeCodeProcess).toBe("function");
+	});
+
+	it("should keep an explicit spawn override over the memory group", async () => {
+		const spawnClaudeCodeProcess = vi.fn() as unknown as NonNullable<
+			ClaudeRunnerConfig["spawnClaudeCodeProcess"]
+		>;
+		mockSuccessfulQuery();
+		const runner = new ClaudeRunner({
+			...baseConfig,
+			spawnClaudeCodeProcess,
+			cgroupProcsFile: "/sys/fs/cgroup/cyrus-EM-1/cgroup.procs",
+		});
+		await runner.start("test");
+
+		expect(getQueryOptions().spawnClaudeCodeProcess).toBe(
+			spawnClaudeCodeProcess,
+		);
+	});
 });

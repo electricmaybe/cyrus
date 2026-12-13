@@ -30,6 +30,7 @@ import {
 	StreamingPrompt,
 } from "cyrus-core";
 import dotenv from "dotenv";
+import { createCgroupSpawn } from "./cgroupSpawn.js";
 import { ClaudeMessageFormatter, type IMessageFormatter } from "./formatter.js";
 import { buildHomeDirectoryDisallowedTools } from "./home-directory-restrictions.js";
 import {
@@ -792,9 +793,14 @@ export class ClaudeRunner extends EventEmitter implements IAgentRunner {
 					...(this.config.sandbox && { sandbox: this.config.sandbox }),
 					...(this.config.extraArgs && { extraArgs: this.config.extraArgs }),
 					...(pathToClaudeCodeExecutable && { pathToClaudeCodeExecutable }),
-					...(this.config.spawnClaudeCodeProcess && {
-						spawnClaudeCodeProcess: this.config.spawnClaudeCodeProcess,
-					}),
+					...(this.config.spawnClaudeCodeProcess
+						? { spawnClaudeCodeProcess: this.config.spawnClaudeCodeProcess }
+						: this.config.cgroupProcsFile && {
+								spawnClaudeCodeProcess: createCgroupSpawn(
+									this.config.cgroupProcsFile,
+									this.logger,
+								),
+							}),
 				},
 			};
 
