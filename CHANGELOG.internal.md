@@ -6,7 +6,7 @@ This changelog documents internal development changes, refactors, tooling update
 
 ### Added
 
-- Add `deploy/container/` (start script, Dockerfile, Compose file, settings example) and `docs/CONTAINER.md` to run Cyrus in one container. The start script keeps `config.json` repository fields, builds a new version beside the last good one and starts that one when the update or build fails, can pin a version with `CYRUS_REF`, and has a prepare-only mode (`CYRUS_PREPARE_ONLY=1`). A new `Container` CI workflow runs shellcheck, offline start-script tests, a podman build and prepare-mode starts on the image and on plain `node:22-bookworm`.
+- Add `deploy/container/` (start script, Dockerfile, Compose file, settings example) and `docs/CONTAINER.md` to run Cyrus in one container. The start script keeps `config.json` repository fields, builds a new version beside the last good one and starts that one when the update or build fails, can pin a version with `CYRUS_REF`, and has a prepare-only mode (`CYRUS_PREPARE_ONLY=1`). A new `Container` CI workflow runs shellcheck, offline start-script tests, a podman build and prepare-mode starts on the image and on plain `node:22-bookworm`. ([EM-4582](https://linear.app/electricmaybe/issue/EM-4582/cyrus-container-image-start-script-and-compose-file-in-the-fork), [#7](https://github.com/electricmaybe/cyrus/pull/7))
 
 ## [0.2.86] - 2026-11-25
 
