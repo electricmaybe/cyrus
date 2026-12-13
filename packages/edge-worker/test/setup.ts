@@ -12,6 +12,11 @@ import { vi } from "vitest";
 // present in the developer's shell env.
 process.env.CYRUS_DISABLE_REMOTE_SESSION_STORE = "1";
 
+// Never let an EdgeWorker started by a test (fake timers included) clean the
+// real download caches in the home folder. CacheCleanup tests pass their own
+// env and temporary home folder.
+process.env.CYRUS_CACHE_CLEANUP = "off";
+
 // Keep Claude SDK debug output inside the test workspace to avoid HOME write restrictions.
 const claudeConfigDir =
 	process.env.CLAUDE_CONFIG_DIR ??
