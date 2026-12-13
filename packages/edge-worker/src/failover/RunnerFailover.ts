@@ -519,6 +519,15 @@ export class RunnerFailover {
 		this.starting.add(id);
 	}
 
+	/** True while anything is on the waiting list, being handed over or started. */
+	hasPendingWork(): boolean {
+		return (
+			this.handoffsInFlight.size > 0 ||
+			this.starting.size > 0 ||
+			this.store.listWaiting().length > 0
+		);
+	}
+
 	isStarting(sessionId: string): boolean {
 		return this.starting.has(RunnerFailover.waitingId(sessionId));
 	}

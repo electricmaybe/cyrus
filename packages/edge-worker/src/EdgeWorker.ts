@@ -167,6 +167,7 @@ import { ActivityPoster } from "./ActivityPoster.js";
 import { AgentSessionManager } from "./AgentSessionManager.js";
 import { AskUserQuestionHandler } from "./AskUserQuestionHandler.js";
 import { AttachmentService } from "./AttachmentService.js";
+import { CacheCleanup, isIdleForCleanup } from "./CacheCleanup.js";
 import type { ChatRepositoryProvider } from "./ChatRepositoryProvider.js";
 import { LiveChatRepositoryProvider } from "./ChatRepositoryProvider.js";
 import type { ChatSessionHandlerDeps } from "./ChatSessionHandler.js";
@@ -422,6 +423,8 @@ export class EdgeWorker extends EventEmitter {
 	 */
 	private claudeSessionStore: SessionStore | null = null;
 	private deviceHeartbeat = new DeviceHeartbeat();
+	private sessionsBeingCreated = 0;
+	private cacheCleanup: CacheCleanup;
 	/**
 	 * Tracks recently processed issue-update webhook keys to prevent
 	 * duplicate deliveries from Linear's at-least-once delivery.
@@ -477,6 +480,11 @@ export class EdgeWorker extends EventEmitter {
 		this.config = EdgeWorker.normalizeConfigPaths(config);
 		this.cyrusHome = config.cyrusHome;
 		this.githubTokenStore = new GitHubTokenStore(this.cyrusHome);
+		this.cacheCleanup = new CacheCleanup({
+			cyrusHome: this.cyrusHome,
+			logger: createLogger({ component: "CacheCleanup" }),
+			isIdle: () => this.isIdleForCacheCleanup(),
+		});
 		this.logger = createLogger({ component: "EdgeWorker" });
 		this.ctoReviewWebhook = new CtoReviewWebhookNotifier({
 			config: readCtoReviewWebhookConfig(),
@@ -939,6 +947,7 @@ export class EdgeWorker extends EventEmitter {
 		// Start shared application server (this also starts Cloudflare tunnel if CLOUDFLARE_TOKEN is set)
 		await this.sharedApplicationServer.start();
 		this.deviceHeartbeat.start();
+		void this.cacheCleanup.start();
 
 		// Everything the runners need is up (egress proxy, sandbox settings,
 		// shared server): only now start work that was stored before the restart
@@ -3210,6 +3219,17 @@ ${taskSection}`;
 		return "idle";
 	}
 
+	private isIdleForCacheCleanup(): boolean {
+		return isIdleForCleanup({
+			status: this.computeStatus(),
+			sessionsBeingCreated: this.sessionsBeingCreated,
+			slots: [this.runnerSlots, this.geminiRunnerSlots, this.claudeRunnerSlots],
+			failoverPending: this.runnerFailover.hasPendingWork(),
+			prSessions:
+				this.activeGitHubPrSessions.size + this.queuedGitHubPrEvents.size,
+		});
+	}
+
 	/**
 	 * Test-only: dispatch a synthetic Slack webhook event through the chat
 	 * session handler. Used by the F1 test harness to exercise the Slack →
@@ -3284,6 +3304,7 @@ ${taskSection}`;
 		// of that may remove the stored queue the next boot starts.
 		this.runnerFailover.beginShutdown();
 		this.deviceHeartbeat.stop();
+		this.cacheCleanup.stop();
 		this.sessionCgroups.stopAll();
 		// Stop config file watcher
 		await this.configManager.stop();
@@ -4854,6 +4875,17 @@ ${taskSection}`;
 	 * @returns Object containing session details and setup information
 	 */
 	private async createCyrusAgentSession(
+		...args: Parameters<EdgeWorker["createCyrusAgentSessionUntracked"]>
+	): Promise<AgentSessionData> {
+		this.sessionsBeingCreated++;
+		try {
+			return await this.createCyrusAgentSessionUntracked(...args);
+		} finally {
+			this.sessionsBeingCreated--;
+		}
+	}
+
+	private async createCyrusAgentSessionUntracked(
 		sessionId: string,
 		issue: { id: string; identifier: string },
 		repositoriesOrSingle: RepositoryConfig | RepositoryConfig[],
