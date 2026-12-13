@@ -104,6 +104,8 @@ describe("warm-session manual permission policy", () => {
 		// but execute the real EdgeWorker methods and real ClaudeRunner.start.
 		const worker = Object.assign(Object.create(EdgeWorker.prototype), {
 			runnerOrigins: new WeakMap(),
+			runnerCgroups: new WeakMap(),
+			sessionCgroups: { isEnabled: () => false },
 			config: {},
 			cyrusHome: fixture,
 			logger,
@@ -220,6 +222,8 @@ describe("warm sessions with toolApprovalMode auto", () => {
 		};
 		const worker = Object.assign(Object.create(EdgeWorker.prototype), {
 			runnerOrigins: new WeakMap(),
+			runnerCgroups: new WeakMap(),
+			sessionCgroups: { isEnabled: () => false },
 			config: globalMode ? { toolApprovalMode: globalMode } : {},
 			cyrusHome: fixture,
 			logger,
@@ -380,6 +384,8 @@ describe("issue-session toolApprovalMode resolution", () => {
 		logger.withContext.mockReturnValue(logger);
 		const worker = Object.assign(Object.create(EdgeWorker.prototype), {
 			runnerOrigins: new WeakMap(),
+			runnerCgroups: new WeakMap(),
+			sessionCgroups: { isEnabled: () => false },
 			config: { toolApprovalMode: "auto" },
 			logger,
 			skillsPluginResolver: {

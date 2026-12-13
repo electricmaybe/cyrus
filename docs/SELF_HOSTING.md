@@ -16,6 +16,8 @@ Then in your agent:
 
 The setup skill walks you through everything below — automatically.
 
+To run Cyrus in a container (Docker or Podman) instead, see [Running Cyrus in a container](./CONTAINER.md).
+
 ---
 
 ## Manual Setup
@@ -302,6 +304,45 @@ sudo systemctl start cyrus
 Cyrus stores its configuration in `~/.cyrus/config.json`. You can customize tool permissions, issue routing rules, MCP server integrations, and label-based AI modes by editing this file. Cyrus watches the config file and automatically picks up changes—no restart required.
 
 For detailed options, see the [Configuration File Reference](./CONFIG_FILE.md).
+
+### Weekly Cache Cleanup
+
+Sessions download packages and browsers, and these caches grow by several gigabytes a day. Once a week (Sunday 03:00 UTC) Cyrus removes them, but only when no session runs, nothing is queued or waiting, and no session is being created. If Cyrus is busy at that time, it looks again every 15 minutes. The time of the last run is stored in `~/.cyrus/cache-cleanup.json`, so a restart neither repeats nor skips a run. If the last run is more than 7 days old when Cyrus starts, the cleanup runs at the first idle moment after 10 minutes.
+
+Only these are removed:
+
+- `~/.npm/_cacache` and `~/.npm/_npx`
+- `~/.cache/ms-playwright`, only when `PLAYWRIGHT_BROWSERS_PATH` is set to another existing folder
+- unused packages in the pnpm store (`pnpm store prune`, at most 10 minutes), when pnpm and a store exist
+
+Worktrees, `node_modules`, repositories, logs, session history, settings and sign-ins are never touched. A folder is skipped when it is a symbolic link, resolves outside the home folder, or is in use by a running process (its working folder or an open file). Each folder is first renamed to `<name>.cleanup-<time>` and then deleted in the background; left-overs of an interrupted run are deleted at the next start. Each run writes one log line with what was removed, the space freed, the free space before and after, and the duration.
+
+Set `CYRUS_CACHE_CLEANUP` in `~/.cyrus/.env`:
+
+| Value | Effect |
+|-------|--------|
+| `on` (default) | Clean up weekly as described above |
+| `dry-run` | Log the sizes that would be removed; delete nothing |
+| `off` | Do nothing |
+
+An unknown value turns the cleanup off.
+
+---
+
+## Memory limit per session
+
+On Linux, Cyrus can give every Claude and Gemini session its own memory and process limit with control groups (cgroup v2). Then one runaway command, for example a test that leaks memory, is stopped by the kernel before it takes the memory of all other sessions. The session itself goes on, and Cyrus posts a short note to the Linear session: "A command used more than 6 GB of memory and was stopped. The session goes on."
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `CYRUS_SESSION_MEMORY_MAX` | `6G` | Memory limit per session (`512M`, `2G`, …). `0` or `off` switches the feature off. A value Cyrus cannot read is logged and the default is used. |
+| `CYRUS_SESSION_PIDS_MAX` | `1024` | Maximum number of processes per session. |
+
+Each session also gets 1 GB of swap at most (when the kernel offers swap limits). Sessions of the same issue share one group, which is reused when the session continues and removed when the issue is done or canceled.
+
+**What the host needs:** Cyrus must run as root in a container with its own cgroup namespace and a **writable** `/sys/fs/cgroup` (cgroup v2 with the `memory` and `pids` controllers), for example `docker run --cgroupns=private` with write access to the cgroup file system. At start Cyrus moves its own processes into a group `main` and creates one group per session next to it.
+
+When any of this is missing (no cgroup v2, read-only `/sys/fs/cgroup`, not inside its own cgroup namespace, …), Cyrus logs one line starting with `Session memory limit: not available` with the reason and works exactly as without the feature. Codex, Cursor and OpenCode sessions do not use the limit.
 
 ---
 

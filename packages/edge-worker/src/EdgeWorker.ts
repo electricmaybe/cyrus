@@ -82,6 +82,7 @@ import {
 	PersistenceManager,
 	requireLinearWorkspaceId,
 	resolvePath,
+	SessionCgroupManager,
 	WebhookIpValidator,
 } from "cyrus-core";
 import { CursorRunner } from "cyrus-cursor-runner";
@@ -171,6 +172,7 @@ import {
 } from "./AppMentionTrigger.js";
 import { AskUserQuestionHandler } from "./AskUserQuestionHandler.js";
 import { AttachmentService } from "./AttachmentService.js";
+import { CacheCleanup, isIdleForCleanup } from "./CacheCleanup.js";
 import type { ChatRepositoryProvider } from "./ChatRepositoryProvider.js";
 import { LiveChatRepositoryProvider } from "./ChatRepositoryProvider.js";
 import type { ChatSessionHandlerDeps } from "./ChatSessionHandler.js";
@@ -378,6 +380,17 @@ export class EdgeWorker extends EventEmitter {
 		AgentRunnerConfig,
 		RunnerOrigin
 	>();
+	/** Per-session memory groups (cgroup v2); off when the host cannot do it. */
+	private readonly sessionCgroups = new SessionCgroupManager({
+		logger: createLogger({ component: "SessionMemoryLimit" }),
+	});
+	/** Memory group of the run a config was built for. */
+	private readonly runnerCgroups = new WeakMap<
+		AgentRunnerConfig,
+		{ key: string; sessionId: string }
+	>();
+	/** Memory group key per agent session (for cleanup at a final state). */
+	private readonly sessionCgroupKeys = new Map<string, string>();
 	/** Global cap on concurrently executing runner sessions (see maxConcurrentSessions). */
 	private runnerSlots: SessionSemaphore;
 	/** Per-runner cap for Gemini/Antigravity (maxConcurrency: 1 for rolling quota protection). */
@@ -416,6 +429,8 @@ export class EdgeWorker extends EventEmitter {
 	 */
 	private claudeSessionStore: SessionStore | null = null;
 	private deviceHeartbeat = new DeviceHeartbeat();
+	private sessionsBeingCreated = 0;
+	private cacheCleanup: CacheCleanup;
 	/**
 	 * Tracks recently processed issue-update webhook keys to prevent
 	 * duplicate deliveries from Linear's at-least-once delivery.
@@ -471,6 +486,11 @@ export class EdgeWorker extends EventEmitter {
 		this.config = EdgeWorker.normalizeConfigPaths(config);
 		this.cyrusHome = config.cyrusHome;
 		this.githubTokenStore = new GitHubTokenStore(this.cyrusHome);
+		this.cacheCleanup = new CacheCleanup({
+			cyrusHome: this.cyrusHome,
+			logger: createLogger({ component: "CacheCleanup" }),
+			isIdle: () => this.isIdleForCacheCleanup(),
+		});
 		this.logger = createLogger({ component: "EdgeWorker" });
 		this.ctoReviewWebhook = new CtoReviewWebhookNotifier({
 			config: readCtoReviewWebhookConfig(),
@@ -861,6 +881,10 @@ export class EdgeWorker extends EventEmitter {
 		// Load persisted state for each repository
 		await this.loadPersistedState();
 
+		// Own memory group per session (cgroup v2). Logs one line and does
+		// nothing when the host cannot do it.
+		this.sessionCgroups.initialize();
+
 		// App mention trigger: learn Cyrus's own user ids (logs an error when
 		// one of them is in CYRUS_APP_MENTION_ACTOR_IDS). Fire and forget.
 		if (this.appMentionTrigger.isEnabled()) {
@@ -945,6 +969,7 @@ export class EdgeWorker extends EventEmitter {
 		// Start shared application server (this also starts Cloudflare tunnel if CLOUDFLARE_TOKEN is set)
 		await this.sharedApplicationServer.start();
 		this.deviceHeartbeat.start();
+		void this.cacheCleanup.start();
 
 		// Everything the runners need is up (egress proxy, sandbox settings,
 		// shared server): only now start work that was stored before the restart
@@ -3216,6 +3241,17 @@ ${taskSection}`;
 		return "idle";
 	}
 
+	private isIdleForCacheCleanup(): boolean {
+		return isIdleForCleanup({
+			status: this.computeStatus(),
+			sessionsBeingCreated: this.sessionsBeingCreated,
+			slots: [this.runnerSlots, this.geminiRunnerSlots, this.claudeRunnerSlots],
+			failoverPending: this.runnerFailover.hasPendingWork(),
+			prSessions:
+				this.activeGitHubPrSessions.size + this.queuedGitHubPrEvents.size,
+		});
+	}
+
 	/**
 	 * Test-only: dispatch a synthetic Slack webhook event through the chat
 	 * session handler. Used by the F1 test harness to exercise the Slack →
@@ -3290,6 +3326,8 @@ ${taskSection}`;
 		// of that may remove the stored queue the next boot starts.
 		this.runnerFailover.beginShutdown();
 		this.deviceHeartbeat.stop();
+		this.cacheCleanup.stop();
+		this.sessionCgroups.stopAll();
 		// Stop config file watcher
 		await this.configManager.stop();
 		this.planeIssueTracker?.dispose();
@@ -4227,6 +4265,17 @@ ${taskSection}`;
 			this.agentSessionManager.removeSession(session.id);
 		}
 
+		// End what is left in the issues' memory groups and remove them.
+		const cgroupKeys = new Set<string>([issueId]);
+		for (const session of sessions) {
+			const key = this.sessionCgroupKeys.get(session.id);
+			if (key) cgroupKeys.add(key);
+			this.sessionCgroupKeys.delete(session.id);
+		}
+		for (const key of cgroupKeys) {
+			await this.sessionCgroups.destroy(key);
+		}
+
 		// Build the set of repositories involved with this issue so per-repo
 		// cyrus-teardown.sh scripts (if present) can run before worktrees are
 		// removed. Source-of-truth is the session manager: each session's
@@ -4906,6 +4955,17 @@ ${taskSection}`;
 	 * @returns Object containing session details and setup information
 	 */
 	private async createCyrusAgentSession(
+		...args: Parameters<EdgeWorker["createCyrusAgentSessionUntracked"]>
+	): Promise<AgentSessionData> {
+		this.sessionsBeingCreated++;
+		try {
+			return await this.createCyrusAgentSessionUntracked(...args);
+		} finally {
+			this.sessionsBeingCreated--;
+		}
+	}
+
+	private async createCyrusAgentSessionUntracked(
 		sessionId: string,
 		issue: { id: string; identifier: string },
 		repositoriesOrSingle: RepositoryConfig | RepositoryConfig[],
@@ -7043,14 +7103,63 @@ ${taskSection}`;
 				? capRunnerStarts(globallyCapped, perRunnerSlots)
 				: globallyCapped;
 		const marked = origin ? markOriginOnStop(runner, origin) : runner;
-		return startingSessionId && this.ctoReviewWebhook.isEnabled()
-			? notifyOnRunnerEnd(marked, () =>
-					this.checkCtoReviewWebhookForSession(
-						startingSessionId,
-						"session end",
-					),
+		const notified =
+			startingSessionId && this.ctoReviewWebhook.isEnabled()
+				? notifyOnRunnerEnd(marked, () =>
+						this.checkCtoReviewWebhookForSession(
+							startingSessionId,
+							"session end",
+						),
+					)
+				: marked;
+		return this.watchSessionCgroup(notified, config);
+	}
+
+	/**
+	 * While a run in a session memory group runs, report kernel OOM kills to
+	 * the session; at the end of the run remove the group if it is empty
+	 * (background processes are left alone).
+	 */
+	private watchSessionCgroup(
+		runner: IAgentRunner,
+		config: AgentRunnerConfig,
+	): IAgentRunner {
+		const cgroup = this.runnerCgroups.get(config);
+		if (!cgroup) return runner;
+		const { key, sessionId } = cgroup;
+		this.sessionCgroups.watch(key, (event) => {
+			void this.agentSessionManager
+				.createThoughtActivity(
+					sessionId,
+					`A command used more than ${event.limitText} of memory and was stopped. The session goes on.`,
 				)
-			: marked;
+				.catch((error) =>
+					this.logger.debug("Session memory limit: note failed", error),
+				);
+		});
+		return notifyOnRunnerEnd(runner, () =>
+			this.sessionCgroups.releaseIfEmpty(key),
+		);
+	}
+
+	/**
+	 * Put a Claude / Gemini run into its session memory group (reused when the
+	 * session continues). No change to the config when the feature is off.
+	 */
+	private attachSessionCgroup(
+		config: AgentRunnerConfig,
+		runnerType: RunnerType,
+		session: CyrusAgentSession | undefined,
+		sessionId: string,
+	): void {
+		if (runnerType !== "claude" && runnerType !== "gemini") return;
+		if (!this.sessionCgroups.isEnabled()) return;
+		const key = session?.issueContext?.issueId ?? session?.issueId ?? sessionId;
+		const group = this.sessionCgroups.prepareSession(key);
+		if (!group) return;
+		config.cgroupProcsFile = group.procsFile;
+		this.runnerCgroups.set(config, { key, sessionId });
+		this.sessionCgroupKeys.set(sessionId, key);
 	}
 
 	/**
@@ -8395,6 +8504,12 @@ ${input.userComment}
 
 		runnerOrigin.runnerType = result.runnerType;
 		this.runnerOrigins.set(result.config, runnerOrigin);
+		this.attachSessionCgroup(
+			result.config,
+			result.runnerType,
+			session,
+			sessionId,
+		);
 		if (
 			result.runnerType === "claude" &&
 			sessionPlatform === "linear" &&

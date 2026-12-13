@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { StreamingPrompt } from "cyrus-core";
+import { CGROUP_JOIN_SCRIPT, StreamingPrompt } from "cyrus-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GeminiRunner } from "../src/GeminiRunner.js";
 import type {
@@ -257,6 +257,47 @@ describe("GeminiRunner", () => {
 			await expect(runner.start("Second prompt")).rejects.toThrow(
 				"Gemini session already running",
 			);
+		});
+	});
+
+	describe("session memory group", () => {
+		async function spawnCallFor(config: GeminiRunnerConfig) {
+			const custom = new GeminiRunner(config);
+			const promise = custom.start("Hello Gemini");
+			await new Promise((resolve) => setImmediate(resolve));
+			const call = mockSpawn.mock.calls[mockSpawn.mock.calls.length - 1]!;
+			processEmulator.emitEvent(createResultEvent("success"));
+			processEmulator.emitClose(0);
+			await promise;
+			return call;
+		}
+
+		it("spawns the CLI directly when no memory group is set", async () => {
+			const [command, args, options] = await spawnCallFor(defaultConfig);
+			expect(command).not.toBe("/bin/sh");
+			expect(args).toContain("--model");
+			expect(args).not.toContain("cyrus-cgroup");
+			expect(options).toMatchObject({ cwd: TEST_WORKING_DIR });
+		});
+
+		it("starts through the join step with the same args, cwd and env", async () => {
+			const [plainCommand, plainArgs, plainOptions] =
+				await spawnCallFor(defaultConfig);
+			const procsFile = "/sys/fs/cgroup/cyrus-EM-1/cgroup.procs";
+			const [command, args, options] = await spawnCallFor({
+				...defaultConfig,
+				cgroupProcsFile: procsFile,
+			});
+			expect(command).toBe("/bin/sh");
+			expect(args).toEqual([
+				"-c",
+				CGROUP_JOIN_SCRIPT,
+				"cyrus-cgroup",
+				procsFile,
+				plainCommand,
+				...(plainArgs as string[]),
+			]);
+			expect(options).toEqual(plainOptions);
 		});
 	});
 

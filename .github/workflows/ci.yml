@@ -59,3 +59,19 @@ jobs:
         directory: ./coverage/
         fail_ci_if_error: false
         use_oidc: true
+
+  session-memory-limit:
+    # Real cgroup v2 test of the per-session memory limit: a privileged
+    # container with its own cgroup namespace, plain Node image, 300 MB limit.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Run the session memory limit test in a container
+      run: |
+        docker run --rm --privileged --cgroupns=private \
+          -v "$PWD:/repo" -w /repo \
+          -e CYRUS_CGROUP_INTEGRATION=1 \
+          -e CI=true \
+          node:22 \
+          sh -c 'corepack enable && pnpm install --frozen-lockfile --filter cyrus-core && cd packages/core && pnpm exec vitest run test/session-cgroup/SessionCgroups.integration.test.ts'

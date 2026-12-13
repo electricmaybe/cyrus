@@ -9,6 +9,7 @@ import {
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+	buildCgroupSpawnCommand,
 	type IAgentRunner,
 	type IMessageFormatter,
 	type McpServerConfig,
@@ -429,7 +430,12 @@ export class GeminiRunner extends EventEmitter implements IAgentRunner {
 			console.log(
 				`[GeminiRunner] Spawning: ${geminiPath} ${args.map((a) => (a.length > 120 ? `${a.slice(0, 120)}...` : a)).join(" ")}`,
 			);
-			this.process = spawn(geminiPath, args, {
+			// With a session memory group, start through the tiny shell step
+			// that joins the group first; otherwise spawn exactly as before.
+			const spawnTarget = this.config.cgroupProcsFile
+				? buildCgroupSpawnCommand(this.config.cgroupProcsFile, geminiPath, args)
+				: { command: geminiPath, args };
+			this.process = spawn(spawnTarget.command, spawnTarget.args, {
 				cwd: this.config.workingDirectory,
 				stdio: useStdin ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
 				env: geminiEnv,
