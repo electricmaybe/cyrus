@@ -4,6 +4,10 @@ This changelog documents internal development changes, refactors, tooling update
 
 ## [Unreleased]
 
+### Added
+
+- A comment by one of our own Linear apps that mentions Cyrus now wakes it: with `CYRUS_APP_MENTION_ACTOR_IDS` set, an `issueCommentMention` whose author (`actorId`, comment `userId` or `botActor.id`) is listed continues the latest session of the issue, or starts one on the comment. Cyrus's own ids never count; handled comment ids are remembered across restarts; at most 10 wake-ups per issue and hour. Off when unset. See `docs/APP_MENTION_TRIGGER.md`.
+
 ## [0.2.86] - 2026-11-25
 
 - Release 0.2.86 (CYPACK-1661); no internal-only changes since 0.2.85.

@@ -586,7 +586,7 @@ export class RepositoryRouter {
 
 				const fullIssue = await issueTracker.fetchIssue(issueId);
 				const project = await fullIssue?.project;
-				if (!project || !project.name) {
+				if (!project?.name) {
 					this.logger.debug(
 						`No project name found for issue ${issueId} in repository ${repo.name}`,
 					);
@@ -777,6 +777,18 @@ export class RepositoryRouter {
 	 */
 	hasPendingSelection(agentSessionId: string): boolean {
 		return this.pendingSelections.has(agentSessionId);
+	}
+
+	/**
+	 * Agent session id of the latest pending repository selection for an
+	 * issue, or null when there is none.
+	 */
+	getPendingSelectionSessionId(issueId: string): string | null {
+		let found: string | null = null;
+		for (const [sessionId, pending] of this.pendingSelections) {
+			if (pending.issueId === issueId) found = sessionId;
+		}
+		return found;
 	}
 
 	/**

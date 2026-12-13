@@ -164,6 +164,11 @@ import {
 import { Sessions, streamableHttp } from "fastify-mcp";
 import { ActivityPoster } from "./ActivityPoster.js";
 import { AgentSessionManager } from "./AgentSessionManager.js";
+import {
+	AppMentionTrigger,
+	type AppMentionWebhookView,
+	readAppMentionActorIds,
+} from "./AppMentionTrigger.js";
 import { AskUserQuestionHandler } from "./AskUserQuestionHandler.js";
 import { AttachmentService } from "./AttachmentService.js";
 import type { ChatRepositoryProvider } from "./ChatRepositoryProvider.js";
@@ -351,6 +356,7 @@ export class EdgeWorker extends EventEmitter {
 	private runnerFailover: RunnerFailover;
 	/** Signed webhook to the reviewer on "In Review" (docs/CTO_REVIEW_WEBHOOK.md). */
 	private ctoReviewWebhook: CtoReviewWebhookNotifier;
+	private appMentionTrigger: AppMentionTrigger;
 	private runnerAvailabilityStore: RunnerAvailabilityStore;
 	/**
 	 * Sessions whose runner was just replaced after a usage limit. Until the new
@@ -469,6 +475,11 @@ export class EdgeWorker extends EventEmitter {
 		this.ctoReviewWebhook = new CtoReviewWebhookNotifier({
 			config: readCtoReviewWebhookConfig(),
 			logger: createLogger({ component: "CtoReviewWebhook" }),
+		});
+		this.appMentionTrigger = new AppMentionTrigger({
+			actorIds: readAppMentionActorIds(),
+			logger: createLogger({ component: "AppMentionTrigger" }),
+			ownClientId: process.env.LINEAR_CLIENT_ID,
 		});
 		this.persistenceManager = new PersistenceManager(
 			join(this.cyrusHome, "state"),
@@ -849,6 +860,17 @@ export class EdgeWorker extends EventEmitter {
 
 		// Load persisted state for each repository
 		await this.loadPersistedState();
+
+		// App mention trigger: learn Cyrus's own user ids (logs an error when
+		// one of them is in CYRUS_APP_MENTION_ACTOR_IDS). Fire and forget.
+		if (this.appMentionTrigger.isEnabled()) {
+			for (const tracker of new Set(this.issueTrackers.values())) {
+				tracker
+					.fetchCurrentUser()
+					.then((user) => this.appMentionTrigger.addOwnIds([user?.id]))
+					.catch(() => {});
+			}
+		}
 
 		// Pre-warm the 30 most recent Claude sessions in the background
 		// so their first query after restart has near-zero cold-start latency.
@@ -3909,6 +3931,9 @@ ${taskSection}`;
 			if (isIssueAssignedWebhook(webhook)) {
 				return;
 			} else if (isIssueCommentMentionWebhook(webhook)) {
+				// A mention by one of our own apps (docs/APP_MENTION_TRIGGER.md);
+				// no-op unless CYRUS_APP_MENTION_ACTOR_IDS is set.
+				await this.handleAppCommentMention(webhook, repos);
 				return;
 			} else if (isIssueNewCommentWebhook(webhook)) {
 				return;
@@ -3916,6 +3941,8 @@ ${taskSection}`;
 				// Keep unassigned webhook active
 				await this.handleIssueUnassignedWebhook(webhook);
 			} else if (isAgentSessionCreatedWebhook(webhook)) {
+				// A session made for an app mention is started once, by the trigger.
+				if (this.appMentionTrigger.shouldSkipCreatedWebhook(webhook)) return;
 				await this.handleAgentSessionCreatedWebhook(webhook, repos);
 			} else if (isAgentSessionPromptedWebhook(webhook)) {
 				await this.handleUserPromptedAgentActivity(webhook);
@@ -3965,6 +3992,59 @@ ${taskSection}`;
 			// Always decrement counter when webhook processing completes
 			this.activeWebhookCount--;
 		}
+	}
+
+	/**
+	 * An `issueCommentMention` notification. When one of our own apps wrote
+	 * the comment (CYRUS_APP_MENTION_ACTOR_IDS), continue the latest session
+	 * of the issue or start one on the comment, on the same paths as a
+	 * person's prompt or mention. See docs/APP_MENTION_TRIGGER.md.
+	 */
+	private async handleAppCommentMention(
+		webhook: Webhook,
+		repos: RepositoryConfig[],
+	): Promise<void> {
+		if (!this.appMentionTrigger.isEnabled()) return;
+		const tracker = this.issueTrackers.get(webhook.organizationId);
+		await this.appMentionTrigger.handleMention(
+			webhook as unknown as AppMentionWebhookView,
+			{
+				fetchComment: async (commentId) =>
+					tracker ? await tracker.fetchComment(commentId) : null,
+				getLatestSessionId: (issueId) => {
+					// Sessions not yet in the session manager: waiting for a
+					// repository choice, or parked on blocking issues.
+					const waiting =
+						this.repositoryRouter.getPendingSelectionSessionId(issueId) ??
+						this.parkedSessions.get(issueId)?.agentSession.id;
+					if (waiting) return waiting;
+					const sessions =
+						this.agentSessionManager.getSessionsByIssueId(issueId);
+					let latest: (typeof sessions)[number] | undefined;
+					for (const s of sessions) {
+						const at = s.updatedAt ?? s.createdAt ?? 0;
+						if (!latest || at >= (latest.updatedAt ?? latest.createdAt ?? 0)) {
+							latest = s;
+						}
+					}
+					return latest?.id ?? null;
+				},
+				continueSession: (prompted) =>
+					this.handleUserPromptedAgentActivity(prompted),
+				createSessionOnComment: async (commentId) => {
+					if (!tracker) return null;
+					const result = await tracker.createAgentSessionOnComment({
+						commentId,
+					});
+					if (!result.success) return null;
+					const id = (result as { agentSessionId?: string }).agentSessionId;
+					return id ?? (await result.agentSession)?.id ?? null;
+				},
+				startSession: (created) =>
+					this.handleAgentSessionCreatedWebhook(created, repos),
+				persist: () => this.savePersistedState(),
+			},
+		);
 	}
 
 	// ============================================================================
@@ -8732,6 +8812,8 @@ ${input.userComment}
 			agentSessionEntries: serializedState.entries,
 			childToParentAgentSession,
 			issueRepositoryCache,
+			appMentionHandledCommentIds:
+				this.appMentionTrigger.serializeHandledComments(),
 		};
 	}
 
@@ -8739,6 +8821,10 @@ ${input.userComment}
 	 * Restore EdgeWorker mappings from serialized state (v4.0 flat format)
 	 */
 	public restoreMappings(state: SerializableEdgeWorkerState): void {
+		this.appMentionTrigger.restoreHandledComments(
+			state.appMentionHandledCommentIds,
+		);
+
 		// Restore Agent Session state from flat format
 		if (state.agentSessions && state.agentSessionEntries) {
 			this.agentSessionManager.restoreState(
