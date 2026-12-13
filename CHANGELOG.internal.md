@@ -6,7 +6,7 @@ This changelog documents internal development changes, refactors, tooling update
 
 ### Added
 
-- A comment by one of our own Linear apps that mentions Cyrus now wakes it: with `CYRUS_APP_MENTION_ACTOR_IDS` set, an `issueCommentMention` whose author (`actorId`, comment `userId` or `botActor.id`) is listed continues the latest session of the issue, or starts one on the comment. Cyrus's own ids never count; handled comment ids are remembered across restarts; at most 10 wake-ups per issue and hour. Off when unset. See `docs/APP_MENTION_TRIGGER.md`.
+- A comment by one of our own Linear apps that mentions Cyrus now wakes it: with `CYRUS_APP_MENTION_ACTOR_IDS` set, an `issueCommentMention` whose author (`actorId`, comment `userId` or `botActor.id`) is listed continues the latest session of the issue, or starts one on the comment. Cyrus's own ids never count; handled comment ids are remembered across restarts; at most 10 wake-ups per issue and hour. Off when unset. See `docs/APP_MENTION_TRIGGER.md`. ([EM-4585](https://linear.app/electricmaybe/issue/EM-4585/cyrus-a-mention-by-our-own-linear-app-wakes-the-latest-session-of-the), [#8](https://github.com/electricmaybe/cyrus/pull/8))
 
 ## [0.2.86] - 2026-11-25
 
